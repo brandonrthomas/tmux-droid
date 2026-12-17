@@ -1,0 +1,26 @@
+> Write 25 short numbered lines about mountains, plain text, no tools.
+
+
+  1. Mountains rise steeply above surrounding landscapes through tectonic forces.
+  2. Mount Everest stands as Earth's highest peak above sea level.
+  3. Snow and glaciers cap many high-altitude summits year-round.
+  4. Mountain ranges heavily influence local weather patterns and rainfall.
+  5. High elevations feature thin air with significantly lower oxygen levels.
+  6. The Himalayas formed from the ongoing collision of tectonic plates.
+  7. Mountain peaks often serve as the headwaters for major river systems.
+  8. Alpine flora and fauna have adapted uniquely to harsh, cold climates.
+  9. Volcanic mountains form when molten magma erupts onto the crust.
+  10. The Andes form the longest continental mountain range in the world.
+  11. Tree lines mark the altitude boundary where trees can no longer grow.
+  12. Mountain passes have shaped historic trade routes and human migrations.
+  13. Glacial erosion carves distinctive U-shaped valleys through rocky peaks.
+  14. The Rocky Mountains span thousands of miles across North America.
+  15. Temperatures drop steadily as elevation increases up a mountain slope.
+  16. Steep topography makes mountain regions prone to avalanches and landslides.
+  17.
+⣾  Generating...
+└ Tip: Press ctrl+b to send a long task to the background.
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                                                    auto · Gemini 3.8 Flash · low

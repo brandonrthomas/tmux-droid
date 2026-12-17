@@ -1,0 +1,310 @@
+=== frame 49
+[1;2m[38;5;255m[48;5;238m› [0m[38;5;255m[48;5;238mWrite[39m [38;5;255m60[39m [38;5;255mnumbered[39m [38;5;255mlines,[39m [38;5;255meach[39m [38;5;255mone[39m [38;5;255mshort[39m [38;5;255msentence[39m [38;5;255mabout[39m [38;5;255ma[39m [38;5;255mdifferent[39m [38;5;255manimal.[39m [38;5;255mNo[39m [38;5;255mtools,[39m [38;5;255mno[39m [38;5;255mintro.[39m
+[49m  [38;5;12m50. [39mA hummingbird hovers while drinking nectar.
+  [38;5;12m51. [39mA tapir plucks leaves with its flexible snout.
+  [38;5;12m52. [39mA horseshoe crab has blue blood.
+  [38;5;12m53. [39mA polar bear stalks seals on sea ice.
+  [38;5;12m54. [39mA cuttlefish changes its skin color in an instant.
+  [38;5;12m55. [39mA golden eagle soars on rising air.
+  [38;5;12m56. [39mA capybara cools off in shallow water.
+  [38;5;12m57. [39mA leafcutter ant grows fungus on leaf fragments.
+  [38;5;12m58. [39mA king cobra lifts its head and spreads its hood.
+  [38;5;12m59. [39mA wandering albatross glides for hours over the ocean.
+  [38;5;12m60. [39mA chinchilla cleans its dense fur by rolling in dust.
+
+[2m  Worked for 36s • 5:26 AM
+[0m
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mReply in markdown only: a level-2 heading, a 3-level nested list, a table with 6 columns where[39m
+[38;5;255m [39m [38;5;255mone[39m [38;5;255mcell[39m [38;5;255mis[39m [38;5;255mabout[39m [38;5;255m120[39m [38;5;255mcharacters[39m [38;5;255mlong,[39m [38;5;255ma[39m [38;5;255mfenced[39m [38;5;255mpython[39m [38;5;255mcode[39m [38;5;255mblock[39m [38;5;255mwith[39m [38;5;255mone[39m [38;5;255mline[39m [38;5;255mover[39m [38;5;255m150[39m
+[38;5;255m  characters, a sentence with inline code and bold text. Then[39m [38;5;255m20 numbered short lines about col[39m
+[38;5;255m [39m
+[49m
+[2m• [0;1m[38;5;216m## Colors[0m
+  [38;5;116m• [39mVisible
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Astra medium[39m · [38;5;151m/home/user/project[39m
+  [38;5;151m[39m[38;5;116mGreet briefly[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                           ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view
+=== frame 50
+[1;2m[38;5;255m[48;5;238m› [0m[38;5;255m[48;5;238mWrite[39m [38;5;255m60[39m [38;5;255mnumbered[39m [38;5;255mlines,[39m [38;5;255meach[39m [38;5;255mone[39m [38;5;255mshort[39m [38;5;255msentence[39m [38;5;255mabout[39m [38;5;255ma[39m [38;5;255mdifferent[39m [38;5;255manimal.[39m [38;5;255mNo[39m [38;5;255mtools,[39m [38;5;255mno[39m [38;5;255mintro.[39m
+[49m  [38;5;12m52. [39mA horseshoe crab has blue blood.
+  [38;5;12m53. [39mA polar bear stalks seals on sea ice.
+  [38;5;12m54. [39mA cuttlefish changes its skin color in an instant.
+  [38;5;12m55. [39mA golden eagle soars on rising air.
+  [38;5;12m56. [39mA capybara cools off in shallow water.
+  [38;5;12m57. [39mA leafcutter ant grows fungus on leaf fragments.
+  [38;5;12m58. [39mA king cobra lifts its head and spreads its hood.
+  [38;5;12m59. [39mA wandering albatross glides for hours over the ocean.
+  [38;5;12m60. [39mA chinchilla cleans its dense fur by rolling in dust.
+
+[2m  Worked for 36s • 5:26 AM
+[0m
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mReply[39m [38;5;255min[39m [38;5;255mmarkdown[39m [38;5;255monly:[39m [38;5;255ma[39m [38;5;255mlevel-2[39m [38;5;255mheading,[39m [38;5;255ma[39m [38;5;255m3-level[39m [38;5;255mnested[39m [38;5;255mlist,[39m [38;5;255ma[39m [38;5;255mtable[39m [38;5;255mwith[39m [38;5;255m6[39m [38;5;255mcolumns[39m [38;5;255mwhere[39m
+[38;5;255m  one cell[39m [38;5;255mis about[39m [38;5;255m120 characters long, a fenced python code[39m [38;5;255mblock[39m [38;5;255mwith one line over 150[39m
+[38;5;255m  characters, a sentence with inline code and bold text. Then[39m [38;5;255m20 numbered short lines about[39m [38;5;255mcol[39m
+[38;5;255m [39m
+[49m
+[2m• [0;1m[38;5;216m## Colors[0m
+
+  [38;5;116m• [39mVisible light
+  [38;5;116m    • [39mShort wavelengths
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Astra medium[39m · [38;5;151m/home/user/project[39m
+  [38;5;151m[39m[38;5;116mGreet briefly[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                           ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view
+=== frame 60
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mReply[39m [38;5;255min[39m [38;5;255mmarkdown[39m [38;5;255monly:[39m [38;5;255ma[39m [38;5;255mlevel-2[39m [38;5;255mheading,[39m [38;5;255ma[39m [38;5;255m3-level[39m [38;5;255mnested[39m [38;5;255mlist,[39m [38;5;255ma[39m [38;5;255mtable[39m [38;5;255mwith[39m [38;5;255m6[39m [38;5;255mcolumns[39m [38;5;255mwhere[39m
+[38;5;255m  one cell[39m [38;5;255mis about[39m [38;5;255m120 characters long, a fenced python code[39m [38;5;255mblock[39m [38;5;255mwith one line over 150[39m
+[38;5;255m  characters, a sentence with inline code and bold text. Then 20 numbered short lines about[39m [38;5;255mcol[39m
+[38;5;255m [39m
+[49m
+[2m• [0;1m[38;5;216m## Colors[0m
+
+  [38;5;116m• [39mVisible light
+  [38;5;116m    • [39mShort wavelengths
+  [38;5;116m        • [39mViolet
+
+[1m[38;2;249;226;175m   Color    Hex        Red    Green    Blue    Description
+[0m  [2m━━━━━━━  ━━━━━━━━━  ━━━━━  ━━━━━━━  ━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[0m   Teal     [38;2;166;227;161m#008080[39m      0      128     128    This shade mixes equal amounts of green and blue,
+                                               recalling the darker water just beyond the shallows
+                                               on a clear summer day.
+
+  [38;2;205;214;244mpalette [38;2;148;226;213m=[38;2;205;214;244m [38;2;147;153;178m{[38;2;166;227;161m"scarlet"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF2400"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"coral"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF7F50"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"gold"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFD700"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"teal"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#008080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"navy"[38;2;147;153;178m:
+[39m  [38;2;166;227;161m"#000080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"plum"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#DDA0DD"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"ivory"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFFFF0"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"indigo"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#4B0082"[38;2;147;153;178m}[39m
+
+  The hex value [38;2;166;227;161m#FFD700[39m represents [1m[38;5;211mgold[0m.
+  [38;5;12m1. [39mScarlet le
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Astra medium[39m · [38;5;151m/home/user/project[39m
+  [38;5;151m[39m[38;5;116mGreet briefly[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                           ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view
+=== frame 62
+[38;5;255m[48;5;238m  characters, a sentence with inline code and bold text. Then 20 numbered short lines about[39m [38;5;255mcol[39m
+[38;5;255m [39m
+[49m
+[2m• [0;1m[38;5;216m## Colors[0m
+
+  [38;5;116m• [39mVisible light
+  [38;5;116m    • [39mShort wavelengths
+  [38;5;116m        • [39mViolet
+
+[1m[38;2;249;226;175m   Color    Hex        Red    Green    Blue    Description
+[0m  [2m━━━━━━━  ━━━━━━━━━  ━━━━━  ━━━━━━━  ━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[0m   Teal     [38;2;166;227;161m#008080[39m      0      128     128    This shade mixes equal amounts of green and blue,
+                                               recalling the darker water just beyond the shallows
+                                               on a clear summer day.
+
+  [38;2;205;214;244mpalette [38;2;148;226;213m=[38;2;205;214;244m [38;2;147;153;178m{[38;2;166;227;161m"scarlet"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF2400"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"coral"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF7F50"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"gold"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFD700"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"teal"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#008080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"navy"[38;2;147;153;178m:
+[39m  [38;2;166;227;161m"#000080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"plum"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#DDA0DD"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"ivory"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFFFF0"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"indigo"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#4B0082"[38;2;147;153;178m}[39m
+
+  The hex value [38;2;166;227;161m#FFD700[39m represents [1m[38;5;211mgold[0m.
+
+  [38;5;12m1. [39mScarlet leans toward orange.
+  [38;5;12m2. [39mCoral sits between pink and orange.
+  [38;5;12m3.[39m Amber takes its name from fossil
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Astra medium[39m · [38;5;151m/home/user/project[39m
+  [38;5;151m[39m[38;5;116mGreet briefly[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                           ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view
+=== frame 64
+[38;5;255m[48;5;238m [39m
+[49m
+[2m• [0;1m[38;5;216m## Colors[0m
+
+  [38;5;116m• [39mVisible light
+  [38;5;116m    • [39mShort wavelengths
+  [38;5;116m        • [39mViolet
+
+[1m[38;2;249;226;175m   Color    Hex        Red    Green    Blue    Description
+[0m  [2m━━━━━━━  ━━━━━━━━━  ━━━━━  ━━━━━━━  ━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[0m   Teal     [38;2;166;227;161m#008080[39m      0      128     128    This shade mixes equal amounts of green and blue,
+                                               recalling the darker water just beyond the shallows
+                                               on a clear summer day.
+
+  [38;2;205;214;244mpalette [38;2;148;226;213m=[38;2;205;214;244m [38;2;147;153;178m{[38;2;166;227;161m"scarlet"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF2400"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"coral"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF7F50"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"gold"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFD700"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"teal"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#008080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"navy"[38;2;147;153;178m:
+[39m  [38;2;166;227;161m"#000080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"plum"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#DDA0DD"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"ivory"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFFFF0"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"indigo"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#4B0082"[38;2;147;153;178m}[39m
+
+  The hex value [38;2;166;227;161m#FFD700[39m represents [1m[38;5;211mgold[0m.
+
+  [38;5;12m1. [39mScarlet leans toward orange.
+  [38;5;12m2. [39mCoral sits between pink and orange.
+  [38;5;12m3. [39mAmber takes its name from fossilized resin.
+  [38;5;12m4.[39m Gold gives illuminated manuscripts their
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Astra medium[39m · [38;5;151m/home/user/project[39m
+  [38;5;151m[39m[38;5;116mGreet briefly[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                           ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view
+=== frame 66
+[1;2m[38;5;255m[48;5;238m› [0m[38;5;255m[48;5;238mReply[39m [38;5;255min[39m [38;5;255mmarkdown[39m [38;5;255monly:[39m [38;5;255ma[39m [38;5;255mlevel-2[39m [38;5;255mheading,[39m [38;5;255ma[39m [38;5;255m3-level[39m [38;5;255mnested[39m [38;5;255mlist,[39m [38;5;255ma[39m [38;5;255mtable[39m [38;5;255mwith[39m [38;5;255m6[39m [38;5;255mcolumns[39m [38;5;255mwhere[39m [38;5;255mo…[39m
+[49m
+  [38;5;116m• [39mVisible light
+  [38;5;116m    • [39mShort wavelengths
+  [38;5;116m        • [39mViolet
+
+[1m[38;2;249;226;175m   Color    Hex        Red    Green    Blue    Description
+[0m  [2m━━━━━━━  ━━━━━━━━━  ━━━━━  ━━━━━━━  ━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[0m   Teal     [38;2;166;227;161m#008080[39m      0      128     128    This shade mixes equal amounts of green and blue,
+                                               recalling the darker water just beyond the shallows
+                                               on a clear summer day.
+
+  [38;2;205;214;244mpalette [38;2;148;226;213m=[38;2;205;214;244m [38;2;147;153;178m{[38;2;166;227;161m"scarlet"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF2400"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"coral"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF7F50"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"gold"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFD700"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"teal"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#008080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"navy"[38;2;147;153;178m:
+[39m  [38;2;166;227;161m"#000080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"plum"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#DDA0DD"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"ivory"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFFFF0"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"indigo"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#4B0082"[38;2;147;153;178m}[39m
+
+  The hex value [38;2;166;227;161m#FFD700[39m represents [1m[38;5;211mgold[0m.
+
+  [38;5;12m1. [39mScarlet leans toward orange.
+  [38;5;12m2. [39mCoral sits between pink and orange.
+  [38;5;12m3. [39mAmber takes its name from fossilized resin.
+  [38;5;12m4. [39mGold gives illuminated manuscripts their glint.
+  [38;5;12m5. [39mLemon zest has a bright yellow surface.
+  [38;5;12m6.[39m Chart
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Astra medium[39m · [38;5;151m/home/user/project[39m
+  [38;5;151m[39m[38;5;116mGreet briefly[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                           ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view
+=== frame 70
+[1;2m[38;5;255m[48;5;238m› [0m[38;5;255m[48;5;238mReply[39m [38;5;255min[39m [38;5;255mmarkdown[39m [38;5;255monly:[39m [38;5;255ma[39m [38;5;255mlevel-2[39m [38;5;255mheading,[39m [38;5;255ma[39m [38;5;255m3-level[39m [38;5;255mnested[39m [38;5;255mlist,[39m [38;5;255ma[39m [38;5;255mtable[39m [38;5;255mwith[39m [38;5;255m6[39m [38;5;255mcolumns[39m [38;5;255mwhere[39m [38;5;255mo…[39m
+[49m
+[1m[38;2;249;226;175m   Color    Hex        Red    Green    Blue    Description
+[0m  [2m━━━━━━━  ━━━━━━━━━  ━━━━━  ━━━━━━━  ━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+[0m   Teal     [38;2;166;227;161m#008080[39m      0      128     128    This shade mixes equal amounts of green and blue,
+                                               recalling the darker water just beyond the shallows
+                                               on a clear summer day.
+
+  [38;2;205;214;244mpalette [38;2;148;226;213m=[38;2;205;214;244m [38;2;147;153;178m{[38;2;166;227;161m"scarlet"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF2400"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"coral"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF7F50"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"gold"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFD700"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"teal"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#008080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"navy"[38;2;147;153;178m:
+[39m  [38;2;166;227;161m"#000080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"plum"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#DDA0DD"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"ivory"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFFFF0"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"indigo"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#4B0082"[38;2;147;153;178m}[39m
+
+  The hex value [38;2;166;227;161m#FFD700[39m represents [1m[38;5;211mgold[0m.
+
+  [38;5;12m1. [39mScarlet leans toward orange.
+  [38;5;12m2. [39mCoral sits between pink and orange.
+  [38;5;12m3. [39mAmber takes its name from fossilized resin.
+  [38;5;12m4. [39mGold gives illuminated manuscripts their glint.
+  [38;5;12m5. [39mLemon zest has a bright yellow surface.
+  [38;5;12m6. [39mChartreuse falls between yellow and green.
+  [38;5;12m7. [39mOlive green has a muted yellow cast.
+  [38;5;12m8. [39mEmerald takes its name from a gemstone.
+  [38;5;12m9. [39mMint green often looks pale and cool.
+  [38;5;12m10. [39mTeal blends
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Astra medium[39m · [38;5;151m/home/user/project[39m
+  [38;5;151m[39m[38;5;116mGreet briefly[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                           ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view
+=== frame 74
+[1;2m[38;5;255m[48;5;238m› [0m[38;5;255m[48;5;238mReply[39m [38;5;255min[39m [38;5;255mmarkdown[39m [38;5;255monly:[39m [38;5;255ma[39m [38;5;255mlevel-2[39m [38;5;255mheading,[39m [38;5;255ma[39m [38;5;255m3-level[39m [38;5;255mnested[39m [38;5;255mlist,[39m [38;5;255ma[39m [38;5;255mtable[39m [38;5;255mwith[39m [38;5;255m6[39m [38;5;255mcolumns[39m [38;5;255mwhere[39m [38;5;255mo…[39m
+[49m                                               recalling the darker water just beyond the shallows
+                                               on a clear summer day.
+
+  [38;2;205;214;244mpalette [38;2;148;226;213m=[38;2;205;214;244m [38;2;147;153;178m{[38;2;166;227;161m"scarlet"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF2400"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"coral"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FF7F50"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"gold"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFD700"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"teal"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#008080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"navy"[38;2;147;153;178m:
+[39m  [38;2;166;227;161m"#000080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"plum"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#DDA0DD"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"ivory"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFFFF0"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"indigo"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#4B0082"[38;2;147;153;178m}[39m
+
+  The hex value [38;2;166;227;161m#FFD700[39m represents [1m[38;5;211mgold[0m.
+
+  [38;5;12m1. [39mScarlet leans toward orange.
+  [38;5;12m2. [39mCoral sits between pink and orange.
+  [38;5;12m3. [39mAmber takes its name from fossilized resin.
+  [38;5;12m4. [39mGold gives illuminated manuscripts their glint.
+  [38;5;12m5. [39mLemon zest has a bright yellow surface.
+  [38;5;12m6. [39mChartreuse falls between yellow and green.
+  [38;5;12m7. [39mOlive green has a muted yellow cast.
+  [38;5;12m8. [39mEmerald takes its name from a gemstone.
+  [38;5;12m9. [39mMint green often looks pale and cool.
+  [38;5;12m10. [39mTeal blends blue and green.
+  [38;5;12m11. [39mCyan ink absorbs red light.
+  [38;5;12m12. [39mAzure evokes a clear daytime sky.
+  [38;5;12m13. [39mCobalt blue colors glass and ceramics.
+  [38;5;12m14.[39m Navy is
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Astra medium[39m · [38;5;151m/home/user/project[39m
+  [38;5;151m[39m[38;5;116mGreet briefly[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                           ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view
+=== frame 78
+[1;2m[38;5;255m[48;5;238m› [0m[38;5;255m[48;5;238mReply[39m [38;5;255min[39m [38;5;255mmarkdown[39m [38;5;255monly:[39m [38;5;255ma[39m [38;5;255mlevel-2[39m [38;5;255mheading,[39m [38;5;255ma[39m [38;5;255m3-level[39m [38;5;255mnested[39m [38;5;255mlist,[39m [38;5;255ma[39m [38;5;255mtable[39m [38;5;255mwith[39m [38;5;255m6[39m [38;5;255mcolumns[39m [38;5;255mwhere[39m [38;5;255mo…[39m
+[49m  [38;2;166;227;161m"#000080"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"plum"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#DDA0DD"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"ivory"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#FFFFF0"[38;2;147;153;178m,[38;2;205;214;244m [38;2;166;227;161m"indigo"[38;2;147;153;178m:[38;2;205;214;244m [38;2;166;227;161m"#4B0082"[38;2;147;153;178m}[39m
+
+  The hex value [38;2;166;227;161m#FFD700[39m represents [1m[38;5;211mgold[0m.
+
+  [38;5;12m1. [39mScarlet leans toward orange.
+  [38;5;12m2. [39mCoral sits between pink and orange.
+  [38;5;12m3. [39mAmber takes its name from fossilized resin.
+  [38;5;12m4. [39mGold gives illuminated manuscripts their glint.
+  [38;5;12m5. [39mLemon zest has a bright yellow surface.
+  [38;5;12m6. [39mChartreuse falls between yellow and green.
+  [38;5;12m7. [39mOlive green has a muted yellow cast.
+  [38;5;12m8. [39mEmerald takes its name from a gemstone.
+  [38;5;12m9. [39mMint green often looks pale and cool.
+  [38;5;12m10. [39mTeal blends blue and green.
+  [38;5;12m11. [39mCyan ink absorbs red light.
+  [38;5;12m12. [39mAzure evokes a clear daytime sky.
+  [38;5;12m13. [39mCobalt blue colors glass and ceramics.
+  [38;5;12m14. [39mNavy is a deep shade of blue.
+  [38;5;12m15. [39mLavender is a pale purple.
+  [38;5;12m16. [39mLilac often has a pinkish cast.
+  [38;5;12m17. [39mMagenta mixes red and blue light.
+  [38;5;12m18. [39mBurgundy
+
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Astra medium[39m · [38;5;151m/home/user/project[39m
+  [38;5;151m[39m[38;5;116mGreet briefly[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                           ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view
+=== frame 82
+[1;2m[38;5;255m[48;5;238m› [0m[38;5;255m[48;5;238mReply[39m [38;5;255min[39m [38;5;255mmarkdown[39m [38;5;255monly:[39m [38;5;255ma[39m [38;5;255mlevel-2[39m [38;5;255mheading,[39m [38;5;255ma[39m [38;5;255m3-level[39m [38;5;255mnested[39m [38;5;255mlist,[39m [38;5;255ma[39m [38;5;255mtable[39m [38;5;255mwith[39m [38;5;255m6[39m [38;5;255mcolumns[39m [38;5;255mwhere[39m [38;5;255mo…[39m
+[49m  [38;5;12m2. [39mCoral sits between pink and orange.
+  [38;5;12m3. [39mAmber takes its name from fossilized resin.
+  [38;5;12m4. [39mGold gives illuminated manuscripts their glint.
+  [38;5;12m5. [39mLemon zest has a bright yellow surface.
+  [38;5;12m6. [39mChartreuse falls between yellow and green.
+  [38;5;12m7. [39mOlive green has a muted yellow cast.
+  [38;5;12m8. [39mEmerald takes its name from a gemstone.
+  [38;5;12m9. [39mMint green often looks pale and cool.
+  [38;5;12m10. [39mTeal blends blue and green.
+  [38;5;12m11. [39mCyan ink absorbs red light.
+  [38;5;12m12. [39mAzure evokes a clear daytime sky.
+  [38;5;12m13. [39mCobalt blue colors glass and ceramics.
+  [38;5;12m14. [39mNavy is a deep shade of blue.
+  [38;5;12m15. [39mLavender is a pale purple.
+  [38;5;12m16. [39mLilac often has a pinkish cast.
+  [38;5;12m17. [39mMagenta mixes red and blue light.
+  [38;5;12m18. [39mBurgundy resembles dark red wine.
+  [38;5;12m19. [39mOchre pigments come from iron-rich earth.
+  [38;5;12m20. [39mIvory is a warm off-white.
+[2m  └ [0;1m[38;5;211mTip:[0m Switch models or reasoning effort quickly with [1m[38;5;211m/model[0m.
+
+[2m  Worked for 18s • 5:27 AM
+[0m
+
+[1m›[0m [2mAsk Codex to do anything[0m
+
+  [38;5;223mGPT-6.2-Astra medium[39m · [38;5;151m/home/user/project[39m
+  [38;5;151m[39m[38;5;116mGreet briefly[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts                                           ⚠ [38;5;179m1 warning[39m · [1mf2[0m to view

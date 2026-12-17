@@ -1,0 +1,33 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☐ Blocked boot
+
+│ The classifier blocked the first boot of the test VM. Everything needed is built and checked, and nothing ran, so the
+│ machine is unchanged until the run comes back. How do you want to proceed?
+
+❯ 1. Approve this one run         ┌──────────────────────────────────────────┐
+  2. Switch to manual mode        │ cd /home/user/proj                       │
+  3. Stop here for now            │ mkdir -p build/out                       │
+                                  │ run the thing                            │
+                                  └──────────────────────────────────────────┘
+
+                                  Notes: press n to add notes
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Chat about this
+
+Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

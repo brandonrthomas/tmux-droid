@@ -1,0 +1,24 @@
+Switch Model
+
+  Search:
+          ────────────────────
+
+  Gemini 4 Neon
+  Gemini 4 Carbon
+  Gemini 4 Argon
+  Gemini 4 Hydrogen
+  Orchestrator (Neon)
+  Orchestrator (Carbon)
+  Orchestrator (Argon)
+> Gemini 3.8 Flash      (current)
+  Claude Opus 5.5
+  Claude Sonnet 5.5
+  GPT-OSS 120B (Medium)
+
+  Effort  ◂        ◉──────────────○──────────────○        ▸
+                  low          medium          high
+            Faster responses, lighter reasoning — great for simpler tasks
+
+Keyboard: ↑/↓ Navigate  ←/→ Effort  enter Select  esc Go Back
+
+                                                                                        Gemini 3.8 Flash · low

@@ -1,0 +1,16 @@
+
+
+• I’ll create b.txt containing hello, then run the command
+
+
+› STEER also mention the time
+
+• Queued follow-up inputs
+  ↳ QUEUED please say bye
+    shift+← edit last queued message
+
+
+› Ask Codex to do anything
+
+  GPT-6-Astra low · /home/user/project · Write Terminal Poem and Tmux Note
+  ← for agents · ? for shortcuts                                                    ⚠ 6 warnings · f2 to view

@@ -1,0 +1,20 @@
+──────────────────────────────────────────────────────────────────────────────────────────
+ Update Available
+ New version 1.4.0 is available. Run pi update
+ Changelog: https://pi.dev/changelog
+──────────────────────────────────────────────────────────────────────────────────────────
+
+
+ slow please answer
+
+
+ thinking step 0. thinking step 1. thinking step 2. thinking step 3. thinking step 4.
+ thinking step 5. thinking step 6. thinking step 7. thinking step 8. thinking step 9.
+ thinking step 10. thinking step 11. thinking step 12. thinking step 13. thinking step
+ 14.
+
+── ⠹ Working ─────────────────────────────────────────────────────────────────────────────
+
+──────────────────────────────────────────────────────────────────────────────────────────
+/home/user/project
+28.2%/32k (auto)                                                           fake-1 • medium

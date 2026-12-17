@@ -1,0 +1,28 @@
+
+           Claude Code v2.1.332
+ ▐▛███▛█   Opus 5.5 with high effort
+▝▜██████▀  Claude Ultra
+ ▝▝   ▝▝   /home/user/proj
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+─────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────
+  user@host:/home/user/proj
+  ⏵⏵ auto mode on (shift+tab to cycle) · ←…

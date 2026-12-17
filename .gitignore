@@ -1,0 +1,12 @@
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+.idea/
+*.iml
+__pycache__/
+.kotlin/
+
+# machine-specific notes (real servers, devices, house rules); never commit
+CLAUDE.local.md

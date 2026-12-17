@@ -1,0 +1,24 @@
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────
+Rewind Conversation
+
+  Then reply with the single word QUEUEDONE
+    (9m ago)
+
+  Without tools, write 80 numbered lines about mountains, one sentence each.
+    (8m ago)
+
+  No tools. Reply in markdown: an H2 heading, a nested list 2 levels, a 6-colum...
+    (7m ago)
+
+  Run 30 separate shell commands, one tool call each, in order: echo m1, echo m...
+    (5m ago)
+
+> (current)
+  [8-12 of 12 items]
+
+Keyboard: ↑/↓ Navigate  enter Select  esc Cancel
+
+                                                                       auto · Gemini 4 Neon · medium

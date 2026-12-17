@@ -1,0 +1,24 @@
+• Permission selection requested: Ask for approval
+
+
+› Run touch /var/tmp/cx-approval-test.txt with escalated permissions (request approval from me with
+  sandbox_permissions require_escalated).
+
+
+• Running touch /var/tmp/cx-approval-test.txt
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Allow this command to create /var/tmp/cx-approval-test.txt outside the sandbox?
+
+  $ touch /var/tmp/cx-approval-test.txt
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `touch /var/tmp/cx-approval-test.txt` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel

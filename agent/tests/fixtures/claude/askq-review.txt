@@ -1,0 +1,19 @@
+  Here is where things stand on both items.
+
+● Bash(bash ~/bin/check.sh)
+  ⎿  all checks passed
+
+────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☒ Install  ☒ Commit  ✔ Submit  →
+
+Review your answers
+
+ │ ● (1) Install the hook change in the kit and in the trial instance (both now at the same version)?
+ │   → Yes, kit and trial (Recommended)
+ │ ● (2) Commit the code and apply its rule text, canary first, in a throwaway instance; whether the
+ │   canary passes decides the rest?
+   → Yes, commit and apply (Recommended)
+
+❯ 1. Submit answers
+  2. Cancel
+────────────────────────────────────────────────────────────────────────────────────────────────

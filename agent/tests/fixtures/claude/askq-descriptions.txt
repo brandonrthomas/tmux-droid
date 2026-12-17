@@ -1,0 +1,20 @@
+● Asking which fruit.
+
+
+────────────────────────────────────────────────────────────────────────────────
+ ☐ Fruit
+
+Which fruit do you pick?
+
+❯ 1. Apple
+     Crisp, sweet-tart, keeps the doctor away
+     (allegedly).
+  2. Mango
+     Juicy, tropical, gloriously messy to eat.
+  3. Banana
+     Portable, potassium-rich, comes with its own wrapper.
+  4. Type something.
+────────────────────────────────────────────────────────────────────────────────
+  5. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel

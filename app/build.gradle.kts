@@ -1,0 +1,71 @@
+import java.io.File
+import java.util.Properties
+
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.kotlin.serialization)
+}
+
+android {
+    namespace = "dev.tmuxdroid"
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = "dev.tmuxdroid"
+        minSdk = 31
+        targetSdk = 36
+        versionCode = 3
+        versionName = "0.3.0-beta.1"
+    }
+
+    // The release key stays out of the repo: a properties file (storeFile, storePassword, keyAlias,
+    // keyPassword) at $TDROID_SIGNING, else ~/.config/tmux-droid/signing.properties. Without it the
+    // release APK is built unsigned.
+    val signing = File(System.getenv("TDROID_SIGNING")
+        ?: "${System.getProperty("user.home")}/.config/tmux-droid/signing.properties")
+    val releaseSigning = if (signing.isFile) signingConfigs.create("release") {
+        val p = Properties().apply { signing.inputStream().use { load(it) } }
+        storeFile = file(p.getProperty("storeFile"))
+        storePassword = p.getProperty("storePassword")
+        keyAlias = p.getProperty("keyAlias")
+        keyPassword = p.getProperty("keyPassword")
+    } else null
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = releaseSigning
+        }
+    }
+
+    buildFeatures {
+        compose = true
+    }
+
+    packaging {
+        resources {
+            excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*")
+        }
+    }
+}
+
+dependencies {
+    implementation(platform(libs.compose.bom))
+    implementation(libs.compose.material3)
+    implementation(libs.compose.material.icons)
+    implementation(libs.compose.ui)
+    implementation(libs.compose.ui.tooling.preview)
+    debugImplementation(libs.compose.ui.tooling)
+    implementation(libs.activity.compose)
+    implementation(libs.lifecycle.runtime.compose)
+    implementation(libs.navigation.compose)
+    implementation(libs.serialization.json)
+    implementation(libs.sshj)
+    implementation(libs.bcprov)
+    implementation(libs.markdown.m3)
+    implementation(libs.biometric)
+    implementation(libs.fragment)
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlin.test)
+}

@@ -1,0 +1,20 @@
+ Changelog: https://pi.dev/changelog
+──────────────────────────────────────────────────────────────────────────────────────────
+
+──────────────────────────────────────────────────────────────────────────────────────────
+
+Model Configuration
+Session-only. Ctrl+S to save to settings.
+
+>
+
+→ ✓ fake-1 [fake]
+
+  Model Name: fake-1
+
+  Model catalogs refreshed.
+  Enter toggle · Ctrl+A all · Ctrl+X clear · Ctrl+P provider · Alt+Up/Alt+Down reorder ·
+Ctrl+S save · all enabled
+──────────────────────────────────────────────────────────────────────────────────────────
+/home/user/project
+0.0%/32k (auto)                                                            fake-1 • medium

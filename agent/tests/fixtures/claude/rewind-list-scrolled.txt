@@ -1,0 +1,30 @@
+
+✻ Churned for 1s · done 12:44 PM
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the code and/or conversation to the point before…
+
+    ↑ 9 more
+    Write a 600-word story about a lighthouse keeper. Minimal thinking, no tools.
+    No code changes
+
+    Use tools one at a time, in order: 1) Bash: echo hello-ok  2) Bash: ls /nonexistent-dir-x…
+    notes-file-for-testing.md +3
+
+    Use the AskUserQuestion tool to ask me to pick a colour, with previews. Make the question…
+    No code changes
+
+    Now use the AskUserQuestion tool once with two questions (no previews): Q1 header Fruit, …
+    No code changes
+
+    Reply only with the number of lines in this message. line-one…
+    No code changes
+
+  ❯ (current)
+
+
+
+
+
+  Enter to continue · Esc to cancel

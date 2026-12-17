@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Opus 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   /home/user/proj · /rc
+
+
+❯ Reply with just the word hi
+
+● hi
+
+✻ Crunched for 0s · done 9:06 AM
+
+❯ Reply with just ok
+
+● ok
+
+✻ Cooked for 0s · done 9:07 AM
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore the code and/or conversation to the point before…
+
+    Reply with just the word hi
+    No code changes
+
+  ❯ Reply with just ok
+    No code changes
+
+    (current)
+
+
+
+  Enter to continue · Esc to cancel

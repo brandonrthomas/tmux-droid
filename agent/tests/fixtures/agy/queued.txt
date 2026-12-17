@@ -1,0 +1,10 @@
+────────────────────────────────────────────────────────────
+> Run this shell command: sleep 12 && echo done
+
+○ Running (sleep 12 && echo done) (ctrl+o to expand)
+⣾  Running command...
+▸ QUEUED then say bye (alt+m to send immediately)
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Press up to edit queued messages                                                      Gemini 3.8 Flash · low
