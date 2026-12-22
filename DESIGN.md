@@ -30,7 +30,7 @@ Android app ──SSH──▶ tdroid-agent serve   (python3 stdlib, one per ser
 - The agent is not a daemon and opens no port. The app runs it over SSH, and it exits when stdin closes.
 - **The agent never attaches a tmux client and never resizes windows.** Two layout changes only: `split-pane` when the user asks for one, and zoom-while-viewed (since 2026-11-10): the open pane is zoomed to fill its window (`resize-pane -Z`) so full-screen programs draw more rows, and the window goes back to how it was when the app leaves the pane, goes to the background, or disconnects. The saved state lives on the window (`@tdroid-zoom`), so a helper that takes over after a reconnect restores the original, and a new helper undoes zooms left by one that was killed. A window the user changed meanwhile (unzoomed, other pane) is left alone.
 - The agent is installed per server as `~/.local/bin/tdroid-agent` (a copy, or a symlink to
-  `agent/tdroid_agent.py`). `agent/dev/deploy.sh HOST…` copies it and smoke-tests the hello.
+  `agent/tdroid_agent.py`). `agent/dev/deploy.sh HOST…` copies it and installs the copy only if it says hello.
   The app runs it by absolute path, `"$HOME/.local/bin/tdroid-agent" serve`, since a non-interactive
   SSH session may not have `~/.local/bin` on PATH.
 

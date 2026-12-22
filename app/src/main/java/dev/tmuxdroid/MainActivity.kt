@@ -108,6 +108,9 @@ class MainActivity : FragmentActivity() {
                     // and a navigate() then gets lost; wait for the stack to exist first.
                     snapshotFlow { nav.currentBackStackEntry }.first { it != null }
                     hub.pendingNav.value = null
+                    // Already on screen: a second entry for the same pane would find it open, and the first
+                    // one's disposal would then close it, leaving a thread that sends but never updates.
+                    if (hub.open.value == ref) return@LaunchedEffect
                     nav.navigate(threadRoute(ref)) { popUpTo("inbox") }
                 }
                 Box(Modifier.fillMaxSize().background(Tone.Ink)) {
@@ -192,7 +195,7 @@ class MainActivity : FragmentActivity() {
         hub.lock.onForeground()
         if (hub.lock.locked.value && !prompting) autoPrompt = true
         hub.restoreWatching()
-        hub.setUiVisible(true)
+        hub.activityStarted()
     }
 
     override fun onResume() {
@@ -206,7 +209,7 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         hub.lock.onBackground()
-        hub.setUiVisible(false)
+        hub.activityStopped()
     }
 
     private fun threadRoute(ref: PaneRef) = "thread/${Uri.encode(ref.server)}/${Uri.encode(ref.pane)}"

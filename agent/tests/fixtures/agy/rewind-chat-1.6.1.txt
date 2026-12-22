@@ -1,0 +1,24 @@
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────
+Rewind Conversation (chat only)
+Workspace and artifact files are left untouched.
+
+  Reply with just the word apple.
+    (2m ago)
+
+  Reply with just the word banana.
+    (2m ago)
+
+  Reply with just the word cherry.
+    (1m ago)
+
+  Reply with just the word date.
+    (1m ago)
+
+> (current)
+
+Keyboard: ↑/↓ Navigate  enter Select  esc Cancel
+
+                                                                         auto · Gemini Neon · medium

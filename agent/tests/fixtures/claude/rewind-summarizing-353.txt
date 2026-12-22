@@ -1,0 +1,45 @@
+ ▐▛███▛█   Claude Code v2.1.353
+▝▜██████▀  Fable 5.2 with high effort · Claude Ultra
+ ▝▝   ▝▝   ~/project · /rc
+
+
+❯ Reply with only the word ALPHA and nothing else.
+
+● ALPHA
+
+✻ Crunched for 1s · done 4:31 PM
+
+❯ Run the bash command sleep 25 and then reply with only the word ECHO.
+
+● Bash(sleep 25)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Use the Edit tool to change the first line of note.txt to 'line three', then reply with only the word FOXTROT.
+
+● Read(/home/user/project/note.txt)
+  ⎿  Read 1 line
+
+● Update(/home/user/project/note.txt
+        )
+  ⎿  Added 1 line, removed 1 line
+      1 -line two
+      1 +line three
+  ⎿  Allowed by auto mode
+
+● FOXTROT
+
+✻ Churned for 4s · done 4:38 PM
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Rewind
+
+  Restore to the point before you sent this message:
+
+  │ Use the Edit tool to change the first line of note.txt to 'line three', then reply with only the word FOXTROT.
+  │ (1m ago)
+
+  The conversation goes back to before this message.
+  The code will be unchanged.
+
+  ✢ Summarizing…
+
+  esc to cancel

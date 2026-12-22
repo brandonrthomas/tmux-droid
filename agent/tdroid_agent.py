@@ -40,6 +40,12 @@ STATE_DIR = os.environ.get("TDROID_STATE_DIR", os.path.expanduser("~/.cache/tdro
 TMUX_SOCKET = os.environ.get("TDROID_TMUX_SOCKET", "")
 # Last known activity per pane, kept between agent runs (the agent restarts with every connection).
 ACTIVITY_FILE = os.path.join(os.path.dirname(os.path.normpath(STATE_DIR)), "activity.json")
+# Claude rewinds seen on screen, per transcript: [leaf, cut] (TranscriptNormalizer.head), newest 50
+REWIND_FILE = os.path.join(os.path.dirname(os.path.normpath(STATE_DIR)), "rewind.json")
+# Titles found by reading whole transcripts, so a new helper needn't (get_session_name)
+NAMES_FILE = os.path.join(os.path.dirname(os.path.normpath(STATE_DIR)), "names.json")
+ESC_GAP = 0.1  # s between two Escapes in one `keys` op
+REWIND_CHECK_S = 4  # s after agy's or Codex's rewind closes: look for its cut every poll / pane refresh each second
 
 LIST_DIRS_MAX = 500  # list-dirs entries per reply
 
@@ -58,11 +64,14 @@ QUIET_GAP = 30
 # network switched) lingers until TCP gives up.
 IDLE_TIMEOUT = float(os.environ.get("TDROID_IDLE_TIMEOUT", "300"))
 
+DRAIN_TIMEOUT = 10  # s a helper that is leaving waits for input still queued for a pane
+
 # A poll-loop step that keeps failing sends at most one `error` event per this many seconds.
 ERROR_EVERY = 30
+UPDATE_QUIET = 5  # an updated helper makes way for the new one once nothing but pings came for this many seconds
 SCREEN_FAIL_INTERVAL = 2.0  # screen poll interval while the open pane can't be captured (closed)
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 PROTO = 1
 
 # ---------------------------------------------------------------------------
@@ -77,17 +86,62 @@ def _tmux_base_args():
     return args
 
 
+def whole_text(s):
+    """`s` with each lone surrogate (half an emoji, cut by whatever wrote it) as U+FFFD: such a string
+    can't be written as UTF-8 at all."""
+    try:
+        s.encode()
+        return s
+    except UnicodeEncodeError:
+        return s.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+def tmux_arg(s):
+    """User text as one tmux argument: tmux takes a trailing `;` for the end of the command."""
+    return s[:-1] + "\\;" if s.endswith(";") else s
+
+
+def tmux_name(s):
+    """A name or folder for an argument tmux expands as a format (-c, -n, new-session's -s, rename-window):
+    unescaped, a folder named `#(cmd)` runs cmd. `##` stands for `#`, but tmux leaves #s before a `[` alone."""
+    return tmux_arg(re.sub(r"#+(?![#\[])", lambda m: m.group() * 2, s))
+
+
 def tmux_run(*args, check=True, input_data=None, timeout=10):
     """Run a tmux command and return stdout. Raises on failure if check=True."""
-    cmd = _tmux_base_args() + list(args)
+    if len(args) == 4 and args[:3] == ("capture-pane", "-p", "-t"):
+        shot = getattr(_listing, "screens", {}).get(args[3])
+        if shot is not None:
+            return shot
+    cmd = _tmux_base_args() + [whole_text(a) for a in args]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           input=input_data)
+                           input=whole_text(input_data) if input_data else input_data)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"tmux command timed out: {cmd}")
     if check and r.returncode != 0:
         raise RuntimeError(f"tmux error ({r.returncode}): {r.stderr.strip()}")
     return r.stdout
+
+
+_listing = threading.local()  # .screens: pane id -> text, while this thread lists the panes
+
+
+def capture_screens(pane_ids):
+    """{pane id: screen text} of many panes in few tmux runs: each run costs about as much as the 40
+    captures in it. A pane that closed ends its run early: the ones after it are missing here."""
+    mark, out = f"<<<tdroid {os.urandom(4).hex()}>>>", {}  # unguessable, so pane text can't fake it
+    for i in range(0, len(pane_ids), 40):
+        batch = pane_ids[i:i + 40]
+        args = []
+        for pid in batch:
+            args += ["capture-pane", "-p", "-t", pid, ";", "display-message", "-p", "-t", pid, mark, ";"]
+        try:
+            texts = tmux_run(*args[:-1], check=False).split(mark + "\n")
+        except RuntimeError:
+            continue
+        out.update(zip(batch, texts[:-1]))
+    return out
 
 
 def tmux_server_start():
@@ -274,22 +328,68 @@ def pi_session_dir(pid):
     return proc_view(pid, os.path.normpath(d))
 
 
-def find_pi_session(pi_pid, registry, pane_id=None):
-    """pi info dict for a pane whose process `pi_pid` is pi, in the same shape as Claude's.
-
-    The session file comes from the Clatter registry when pi's clatter extension registered it,
-    else it is the newest file in the process's session directory written since the process
-    started (a pi that hasn't saved a message yet has none: the screen view is used until then).
-    """
-    path, exact = None, False
+def _pi_registered(pi_pid, registry):
+    """The session file pi's clatter extension registered for the process, or None."""
+    path = None
     for e in registry:
         try:
             sf = proc_view(pi_pid, e.get("sessionFile") or "")
             if int(e.get("pid") or 0) == pi_pid and sf and os.path.isfile(sf):
-                path, exact = sf, True
+                path = sf
         except (TypeError, ValueError):
             continue
-    if path is None:
+    return path
+
+
+def share_pi_files(pids, registry):
+    """{pid: session file or None} for each unregistered pi that shares its session directory with
+    another pi: "the newest file" would be the same one for all, and move between them with every message.
+    A file goes to the pi started last before the file was; each pi takes the file started last of its
+    own, else of those no pi took that were written since it started. File times that don't change with
+    every message keep the choice the same from poll to poll and from one helper to the next."""
+    dirs = {}
+    for pid in pids:
+        d = pi_session_dir(pid)
+        if d:
+            dirs.setdefault(d, []).append((_proc_start_time(pid) or 0, pid))
+    out = {}
+    for d, group in dirs.items():
+        if len(group) < 2:
+            continue
+        registered = {pid: _pi_registered(pid, registry) for _, pid in group}
+        guess = sorted(((start, pid) for start, pid in group if not registered[pid]), reverse=True)
+        taken = {os.path.realpath(p) for p in registered.values() if p}
+        files = []  # (when started, last write, path), the last started first
+        for f in glob.glob(os.path.join(glob.escape(d), "*.jsonl")):
+            try:
+                written = os.path.getmtime(f)
+            except OSError:
+                continue
+            if guess and written >= guess[-1][0] - 2 and os.path.realpath(f) not in taken:
+                files.append((_file_started(f), written, f))
+        files.sort(reverse=True)
+        owner = {f: next((pid for start, pid in guess if start <= began + 1), None) for began, _, f in files}
+        for own in (True, False):
+            for start, pid in guess:
+                if out.get(pid) is None:
+                    out[pid] = next((f for _, written, f in files if f not in out.values() and written >= start - 2
+                                     and (owner[f] == pid or not own)), None)
+    return out
+
+
+def find_pi_session(pi_pid, registry, pane_id=None, shared=None):
+    """pi info dict for a pane whose process `pi_pid` is pi, in the same shape as Claude's.
+
+    The session file comes from the Clatter registry when pi's clatter extension registered it,
+    else it is the newest file in the process's session directory written since the process
+    started (a pi that hasn't saved a message yet has none: the screen view is used until then), or
+    the one share_pi_files chose (`shared`) when several pi run there.
+    """
+    path = _pi_registered(pi_pid, registry)
+    exact = path is not None
+    if path is None and pi_pid in (shared or {}):
+        path = shared[pi_pid]
+    elif path is None:
         d = pi_session_dir(pi_pid)
         if d:
             path = newest_since(glob.glob(os.path.join(glob.escape(d), "*.jsonl")), _proc_start_time(pi_pid) or 0)
@@ -766,7 +866,8 @@ def find_claude_session(pane_id, pane_pid, pane_cwd, registry=None, procs=None):
             state = {"busy": "working", "idle": "idle", "waiting": "waiting"}.get(rec.get("status"), state)
         return {
             "sessionId": sid,
-            "name": get_session_name(sid, path),
+            # A name the user gave: a branched session's file can end with a title line naming the original
+            "name": (rec.get("nameSource") == "user" and rec.get("name")) or get_session_name(sid, path),
             "transcript": path is not None,
             "state": state,
             "_exact": True,
@@ -966,6 +1067,54 @@ def find_transcript_by_cwd(cwd):
 
 
 _name_cache = {}  # transcript path -> (bytes scanned, name)
+NAME_WORDS = (b'-title"', b'"agent-name"', b'"session_info"')  # in every title line: its type
+NAME_CHUNK = 128 * 1024  # bigger is slower: each read then maps fresh memory
+NAME_SAVE = 1024 * 1024  # a scan of this many bytes is worth keeping for the next helper
+_names_saved = None  # NAMES_FILE as read once: path -> [inode, bytes scanned, check, name]
+
+
+def _name_check(f, scanned):
+    """A digest of the last bytes before `scanned`: the same in a file that only grew since."""
+    f.seek(max(0, scanned - 1024))
+    return hashlib.md5(f.read(min(scanned, 1024))).hexdigest()
+
+
+def _read_names():
+    saved = _read_json(NAMES_FILE)
+    return saved if isinstance(saved, dict) else {}
+
+
+def _saved_name(path, f):
+    """(bytes scanned, name) an earlier helper kept for the open transcript `f`, if it is still that file."""
+    global _names_saved
+    if _names_saved is None:
+        _names_saved = _read_names()
+    try:
+        ino, scanned, check, name = _names_saved[path]
+        st = os.fstat(f.fileno())
+        if ino == st.st_ino and scanned <= st.st_size and check == _name_check(f, scanned):
+            return scanned, tuple(name) if name else None
+    except (KeyError, TypeError, ValueError):
+        pass
+    return 0, None
+
+
+def _save_name(path, f, scanned, name):
+    """Keep a scan's result in NAMES_FILE. Not for a path in /proc (a sandbox's view): it means nothing
+    once that process is gone."""
+    if path.startswith("/proc/"):
+        return
+    names = _read_names()  # again: another helper may have saved since
+    names.pop(path, None)
+    names[path] = [os.fstat(f.fileno()).st_ino, scanned, _name_check(f, scanned), name]
+    tmp = f"{NAMES_FILE}.{os.getpid()}.{threading.get_ident()}"
+    try:
+        os.makedirs(os.path.dirname(NAMES_FILE), exist_ok=True)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+            json.dump(dict(list(names.items())[-300:]), out)
+        os.replace(tmp, NAMES_FILE)
+    except OSError as e:  # the next helper scans the file again
+        log(f"names file: {e}")
 
 
 def _apply_title(obj, name):
@@ -985,32 +1134,48 @@ def _apply_title(obj, name):
 def get_session_name(session_id, transcript_path):
     """Get the display name for a session from transcript title lines.
 
-    The first call scans the whole file; later calls only read complete lines appended since.
-    Lines are read one at a time, so a transcript of tens of MB is never held in memory at once.
+    The first call scans the whole file, or what was appended since an earlier helper's scan
+    (NAMES_FILE); later calls only read complete lines appended since. Read in chunks, so a transcript
+    of tens of MB is never held in memory at once.
     """
     if not transcript_path or not os.path.isfile(transcript_path):
         return None
-    scanned, name = _name_cache.get(transcript_path, (0, None))
+    cached = _name_cache.get(transcript_path)
+    scanned, name = cached or (0, None)
     try:
         size = os.path.getsize(transcript_path)
         if size < scanned:  # file was replaced/truncated
             scanned, name = 0, None
         if size > scanned:
             with open(transcript_path, "rb") as f:
+                if cached is None:
+                    scanned, name = _saved_name(transcript_path, f)
+                start = scanned
                 f.seek(scanned)
-                while scanned < size:
-                    raw = f.readline()
-                    if not raw.endswith(b"\n"):
-                        break  # a partial last line (being written): read it next time
-                    scanned += len(raw)
-                    if b"title" not in raw and b"agent-name" not in raw and b"session_info" not in raw:
+                rest = []  # the line being read, when it is longer than a chunk
+                while chunk := f.read(NAME_CHUNK):
+                    lines, nl, tail = chunk.rpartition(b"\n")
+                    if not nl:
+                        rest.append(chunk)
                         continue
-                    try:
-                        obj = json.loads(raw)
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        continue
-                    if isinstance(obj, dict):
-                        name = _apply_title(obj, name)
+                    buf = b"".join(rest) + lines + nl
+                    rest = [tail]  # a partial last line (being written) is read again next time
+                    scanned += len(buf)
+                    found = set()  # where the lines that may set a title start
+                    for word in NAME_WORDS:
+                        at = buf.find(word)
+                        while at >= 0:
+                            found.add(buf.rfind(b"\n", 0, at) + 1)
+                            at = buf.find(word, buf.index(b"\n", at))
+                    for at in sorted(found):
+                        try:
+                            obj = json.loads(buf[at:buf.index(b"\n", at)])
+                        except ValueError:
+                            continue
+                        if isinstance(obj, dict):
+                            name = _apply_title(obj, name)
+                if scanned - start >= NAME_SAVE:
+                    _save_name(transcript_path, f, scanned, name)
     except OSError:
         pass
     _name_cache[transcript_path] = (scanned, name)
@@ -1050,10 +1215,10 @@ def get_session_state(session_id, pane_id, harness="claude"):
 
     if harness == "codex":
         # Codex hides its "Working" row while it streams a reply, so the screen alone says idle then:
-        # a turn its session file shows open is working (unless a menu is up).
+        # a turn its session file shows open is working (not under a menu, known or not: "waiting", "unknown").
         screen = get_state_from_screen(pane_id, harness)
         path = find_transcript(session_id) if session_id else None
-        return "working" if screen != "waiting" and path and codex_turn_open(path) else screen
+        return "working" if screen == "idle" and path and codex_turn_open(path) else screen
 
     # Screen fallback
     return get_state_from_screen(pane_id, harness)
@@ -1065,7 +1230,9 @@ _codex_turns = {}  # path -> (bytes read: the start of the first incomplete line
 
 def codex_turn_open(path):
     """Whether a Codex rollout's last turn is still running: its newest turn record is task_started,
-    not task_complete / turn_aborted, and the file changed in the last CODEX_TURN_QUIET s. Each call
+    not task_complete / turn_aborted or the turn's final answer (an AgentMessage with phase
+    final_answer: Codex writes task_complete about 0.2 s after it, while the chat already shows the
+    reply, so the live block showed it twice), and the file changed in the last CODEX_TURN_QUIET s. Each call
     reads only the lines added since the last one (the whole file the first time, or after it shrank),
     so a turn that writes megabytes (a pasted image, big tool output) is still seen as open."""
     try:
@@ -1086,7 +1253,8 @@ def codex_turn_open(path):
                 done += len(line)
                 if b'"type":"task_started"' in line:
                     is_open = True
-                elif b'"type":"task_complete"' in line or b'"type":"turn_aborted"' in line:
+                elif b'"type":"task_complete"' in line or b'"type":"turn_aborted"' in line \
+                        or b'"phase":"final_answer"' in line:
                     is_open = False
     except OSError:
         return False
@@ -1123,14 +1291,139 @@ def _is_rule(s, ch="─"):
     return bool(s) and s.startswith(ch * 3) and s.endswith(ch)
 
 
+def _input_box(lines, glyph="❯"):
+    """The agent's input box, the lowest on screen: a ─ rule, a row starting with `glyph` (Claude's ❯,
+    Codex's ›; the glyph alone when empty), the rows its text goes on to (indented 2, or blank), a ─
+    rule. Returns (first text row, last text row), else None. `lines` as _normalize_screen gives them."""
+    for i in range(len(lines) - 2, 0, -1):
+        if (lines[i] == glyph or lines[i].startswith(glyph + " ")) and _is_rule(lines[i - 1]):
+            j = i + 1
+            while j < len(lines) and (not lines[j] or lines[j].startswith("  ")):
+                j += 1
+            if j < len(lines) and _is_rule(lines[j]):
+                return i, j - 1
+    return None
+
+
 def _input_box_below(lines, end):
-    """Claude's input box (❯ between two rules) somewhere below row `end`."""
-    after = lines[end + 1:]
-    return any((a == "❯" or a.startswith("❯ ")) and _is_rule(after[i - 1]) and _is_rule(after[i + 1])
-               for i, a in enumerate(after) if 0 < i < len(after) - 1)
+    """Claude's input box (see _input_box) somewhere below row `end`."""
+    return _input_box(lines[end + 1:]) is not None
 
 
-def _is_live_menu(lines, end):
+AGY_AGENT_ROW_RE = re.compile(r"^  ● [^\s(]+\(")  # "  ● Bash(sleep 60)  running…": a background agent, listed under the box
+
+
+def _agy_footer_only(rows):
+    """Whether `rows`, those under agy's input box or a menu's hint, are just its footer (at most 3 rows) and
+    its running background agents (any number, between rules). A dialog has 4 at least: title, 2 options, hint."""
+    return len([r for r in rows if r and not _is_rule(r) and not AGY_AGENT_ROW_RE.match(r)]) <= 3
+
+
+def _agent_box(lines, harness):
+    """_input_box for Claude, Codex or agy. agy leaves its box above a menu it draws below: with more than
+    its footer under it, it isn't in use, unless that is the slash list ("tab Complete")."""
+    box = _input_box(lines, INPUT_GLYPH[harness])
+    if box and harness == "agy":
+        under = lines[box[1] + 2:]
+        if not _agy_footer_only(under) and not any("tab Complete" in l for l in under):
+            return None
+    return box
+
+
+CODEX_FOOTER_RE = re.compile(r"^  \S.* · [~/]")  # "  GPT-6-Astra low · /home/user/project · …", under the composer
+
+
+def _codex_composer(lines):
+    """Codex's composer: (first row, last row), or None. Between ─ rules, or (a terminal whose background it
+    knows) a shaded block without them: the lowest "› " row, over the "<model> · <folder>" footer. With
+    neither it may be a menu's highlighted row."""
+    box = _agent_box(lines, "codex")
+    if box:
+        return box
+    i = next((i for i in range(len(lines) - 1, -1, -1) if lines[i] == "›" or lines[i].startswith("› ")), None)
+    if i is None or not (lines[i] in ("›", "› Ask Codex to do anything") or any(map(CODEX_FOOTER_RE.match, lines[i + 1:]))):
+        return None
+    end = i
+    for j in range(i + 1, len(lines)):
+        if lines[j].startswith("  ") and not CODEX_FOOTER_RE.match(lines[j]):
+            end = j
+        elif lines[j]:  # a blank row can be in the text; those after it aren't
+            break
+    return i, end
+
+
+def _composer(lines, harness):
+    """The rows of the agent's input box (first, last), or None."""
+    return _codex_composer(lines) if harness == "codex" else _agent_box(lines, harness)
+
+
+def _pi_editor(lines):
+    """Whether pi's editor shows: the rows between the lowest two rules (its busy line is drawn in the upper
+    one). A selector takes its place between the same rules, but starts with a blank row over its title."""
+    rules = [i for i, l in enumerate(lines) if _is_rule(l) or PI_STATUS_RE.match(l)][-2:]
+    if len(rules) < 2:
+        return False
+    rows = lines[rules[0] + 1:rules[1]]
+    return bool(rows) and (bool(rows[0]) or not any(rows))
+
+
+def _shows_input(lines, harness):
+    """Whether the input box we know of this agent is on screen."""
+    if harness == "pi":
+        return _pi_editor(lines)
+    return _composer(lines, harness) is not None
+
+
+INPUT_GLYPH = {"claude": "❯", "codex": "›", "agy": ">"}
+INPUT_MARGIN = {"claude": 6, "codex": 6, "agy": 4}  # how much narrower than its rules the box's text is
+
+
+# Dim, bright black, a grey of the 256-colour ramp, or an RGB with equal parts below white
+GREY_RE = re.compile(r"\x1b\[(?:[013];)*(?:2|90|38;5;(?:8|23[6-9]|24\d|250)|38;2;([4-9]\d|1\d\d|2[01]\d);\1;\1)m")
+
+
+def parse_input(text, harness):
+    """What the agent's input line holds (Claude's input box, Codex's composer, agy's input box; `text`
+    with its colour codes): "" when empty, None when no input box shows (a menu or dialog in its place)
+    or for other agents. Rows the agent wrapped (the next row's first word wouldn't have fitted in the
+    rule's width less INPUT_MARGIN) are joined with a space, others with a newline. A dimmed or grey
+    first row is a placeholder (Codex's "Ask Codex to do anything", agy's "Auto mode: …"): empty. The
+    lowest box counts: agy draws a rule over each of your messages too ("> …"), above its input box."""
+    glyph = INPUT_GLYPH.get(harness)
+    if not glyph:
+        return None
+    raw = text.split("\n")
+    lines = [ANSI_RE.sub("", r).replace(" ", " ").rstrip() for r in raw]
+    box = _composer(lines, harness)
+    if box is None:
+        return None
+    first, last = box
+    if harness == "agy" and re.match(r"(?:\x1b\[[0-9;]*m)*?\x1b\[(?:[0-9;]*;)?1[;m]", raw[first]):
+        return None  # a bold "> ": agy's echo of your message (its input box isn't on screen)
+    m = re.match(r"(?:\x1b\[[0-9;]*m)*" + glyph + r"(?:\x1b\[[0-9;]*m)*[  ]((?:\x1b\[[0-9;]*m)*)", raw[first])
+    if m and GREY_RE.search(m.group(1)) or (harness == "codex" and lines[first] == "› Ask Codex to do anything"):
+        return ""
+    width = len(lines[first - 1]) if _is_rule(lines[first - 1]) else len(ANSI_RE.sub("", raw[first]))
+    rows = [l[2:] for l in lines[first:last + 1]]
+    out = rows[0]
+    for prev, row in zip(rows, rows[1:]):
+        word = row.split()[0] if row.strip() else ""
+        out += (" " if word and prev and len(prev) + 1 + len(word) > width - INPUT_MARGIN[harness] else "\n") + row
+    return out.rstrip()
+
+
+def _menu_replaced(lines, start, end, harness="claude"):
+    """Whether the menu at rows start..end is only text: the agent's input box is below it (or holds it: a
+    draft "1. …"), or a newer menu is (its cursor, an option 1, a ▔ dialog), even one no parser knows."""
+    box = _codex_composer(lines) if harness == "codex" else _input_box(lines)
+    if box and box[1] >= start:
+        return True
+    cursor = re.compile(r"^ {0,4}›(?: |$)") if harness == "codex" else LIST_CURSOR_RE  # col 0 "❯ ": a queued message
+    return any(cursor.match(l) or _is_rule(l, "▔") or (m := OPTION_RE.match(l)) and m.group(3) == "1"
+               for l in lines[end + 1:])
+
+
+def _is_live_menu(lines, start, end, harness="claude"):
     """A menu the agent is showing now, not a numbered list in the conversation.
 
     Claude Code echoes your earlier messages with a "❯ " prefix (Codex with "› "), so a message that
@@ -1139,12 +1432,9 @@ def _is_live_menu(lines, end):
     below it, and no such hint. Or it sits in a dialog drawn under a "▔▔▔" rule (Claude's /rewind,
     whose confirmation ends at "4. Never mind" with no hint): the nearest rule above it is that one.
     """
-    after = lines[end + 1:]
-    for i in range(1, len(after) - 1):  # Claude's input box: ❯ between two rules
-        a = after[i]
-        if (a == "❯" or a.startswith("❯ ")) and _is_rule(after[i - 1]) and _is_rule(after[i + 1]):
-            return False
-    if any(re.search(r"\besc\b", l, re.I) and "interrupt" not in l.lower() for l in after[:8]):
+    if _menu_replaced(lines, start, end, harness):
+        return False
+    if any(re.search(r"\besc\b", l, re.I) and "interrupt" not in l.lower() for l in lines[end + 1:end + 9]):
         return True
     return next((_is_rule(l, "▔") for l in reversed(lines[:end]) if _is_rule(l) or _is_rule(l, "▔")), False)
 
@@ -1155,7 +1445,8 @@ def _split_preview(lines):
     "Notes: press n to add notes" under it); a tall one is cut by a "├─── ✂ ─── 2 lines hidden ───┤"
     row, kept in the preview as "✂ 2 lines hidden". A narrow pane wraps that row ("├─── ✂ ─── 21 lines",
     "hidden ┤") and the Notes row. Returns (lines with that column cut off and preview-only
-    rows dropped, the preview's text lines: [] for "No preview available"). No box: (lines, None)."""
+    rows dropped, the preview's text lines: [] for "No preview available", the option row the box starts
+    on). The lowest box counts. No box: (lines, None, None)."""
     for i, line in enumerate(lines):
         if not OPTION_RE.match(line) or "┌" not in line:
             continue
@@ -1197,8 +1488,9 @@ def _split_preview(lines):
         preview = [p[1:] if p.startswith(" ") else p for p in preview]
         if [p.strip() for p in preview] == ["No preview available"]:
             preview = []
-        return out + rest, preview
-    return lines, None
+        below, lower, at = _split_preview(rest)
+        return (out + below, preview, i) if lower is None else (out + below, lower, len(out) + at)
+    return lines, None, None
 
 
 ASK_TAIL_BYTES = 8 * 1024 * 1024
@@ -1288,25 +1580,51 @@ def _askq_nav_row(lines, start):
                  if ASKQ_NAV_RE.match(lines[k].strip())), None)
 
 
-def parse_prompt(text, harness=None):
-    """Find a Claude-style numbered menu (permission dialog etc.) on screen.
+def menu_id(question, detail, options):
+    """prompt.id: names a menu by what it asks, whatever is highlighted. `detail`: every row of it, also those
+    the card leaves out, or two long commands with the same end would share an id."""
+    return hashlib.md5(json.dumps([question, detail, [o["label"] for o in options]]).encode()).hexdigest()[:16]
 
-    Returns {"question", "detail", "options": [{"key", "label", "selected"}]} or None.
-    A menu needs ≥2 consecutive numbered options with one marked by ❯; that marker is what
-    separates it from an ordinary numbered list in Claude's output. Uses the lowest menu on screen.
+
+def parse_prompt(text, harness="claude"):
+    """The menu `harness` shows on screen, or None (always, for a pane with no agent: harness None).
+
+    Returns {"id", "question", "detail", "options": [{"key", "label", "selected"}]}. Each agent's own
+    parsers only: text in the shape of another agent's menu is just text."""
+    lines = _normalize_screen(text)
+    if harness == "claude":
+        menu = parse_numbered(lines, harness) or parse_claude_list(lines)
+    elif harness == "codex":
+        menu = parse_numbered(lines, harness) or parse_codex_backtrack(lines) or parse_codex_resume(lines) \
+            or parse_codex_popup(lines)
+    else:
+        menu = parse_agy_menu(lines) if harness == "agy" else parse_pi_menu(lines) if harness == "pi" else None
+    if menu:
+        menu.setdefault("id", menu_id(menu["question"], menu["detail"], menu["options"]))
+    return menu
+
+
+def _arrows(n):
+    """The keys that pick the option n rows below the highlighted one (above, for n < 0)."""
+    return ["Down"] * n + ["Up"] * -n + ["Enter"]
+
+
+def parse_numbered(lines, harness):
+    """Find a numbered menu (permission dialog etc.) of Claude or Codex on screen.
+
+    A menu needs ≥2 consecutive numbered options with one marked by the agent's cursor (❯, Codex's ›); that
+    marker is what separates it from an ordinary numbered list in its output. Uses the lowest menu on screen.
     """
-    lines, preview = _split_preview(_normalize_screen(text))
-    boxed, preview = preview is not None, preview or []
+    glyph = INPUT_GLYPH[harness]
+    lines, preview, box_row = _split_preview(lines) if harness == "claude" else (lines, None, None)
     blocks, cur = [], None
     for i, line in enumerate(lines):
         m = OPTION_RE.match(line)
         if m and (cur is None or int(m.group(3)) == int(cur["options"][-1]["key"]) + 1):
             if cur is None:
                 cur = {"start": i, "options": []}
-            if m.group(2) and "›" in m.group(2):
-                cur["codex"] = True
             cur["options"].append({"key": m.group(3), "label": m.group(4).strip(),
-                                   "selected": bool(m.group(2)), "more": []})
+                                   "selected": glyph in (m.group(2) or ""), "more": []})
             cur["end"] = i
         elif cur is not None and line.startswith(" " * 5) and line.strip():
             cur["options"][-1]["more"].append(line.strip())  # wrapped label, or AskUserQuestion's description
@@ -1316,9 +1634,8 @@ def parse_prompt(text, harness=None):
                 blocks.append(cur)
             cur = None
             if m:  # a "1." that doesn't continue the previous list starts a new one
-                cur = {"start": i, "end": i, "codex": bool(m.group(2) and "›" in m.group(2)),
-                       "options": [{"key": m.group(3), "label": m.group(4).strip(), "selected": bool(m.group(2)),
-                                    "more": []}]}
+                cur = {"start": i, "end": i, "options": [{"key": m.group(3), "label": m.group(4).strip(),
+                                                          "selected": glyph in (m.group(2) or ""), "more": []}]}
     if cur is not None:
         blocks.append(cur)
     def askq(b):
@@ -1332,7 +1649,7 @@ def parse_prompt(text, harness=None):
         ("← ☒ A  ☐ B  ✔ Submit →"), which no todo list draws: that one counts up to ASKQ_NAV_ROWS rows
         above, since the last step ("Review your answers", then Submit/Cancel) lists the answers
         between it and the options."""
-        if b.get("codex"):
+        if harness == "codex":
             return False
         q = b["start"] - 1
         while q >= 0 and not lines[q].strip():
@@ -1340,37 +1657,42 @@ def parse_prompt(text, harness=None):
         while q > 0 and lines[q].lstrip().startswith("│") and lines[q - 1].lstrip().startswith("│"):
             q -= 1  # a long question wraps onto several "│" rows: start from its first
         above = [l.strip() for l in lines[max(0, q - 4):max(0, q)]]
-        return boxed or any(l.startswith(("☐", "☒", "✔")) for l in above) or \
+        return b["start"] == box_row or any(l.startswith(("☐", "☒", "✔")) for l in above) or \
             _askq_nav_row(lines, b["start"]) is not None
     blocks = [b for b in blocks if len(b["options"]) >= 2 and any(o["selected"] for o in b["options"])
-              and (_is_live_menu(lines, b.get("end", b["start"]))
-                   or (askq(b) and not _input_box_below(lines, b.get("end", b["start"]))))]
+              and (_is_live_menu(lines, b["start"], b["end"], harness)
+                   or (askq(b) and not _menu_replaced(lines, b["start"], b["end"])))]
     if not blocks:
-        return parse_pi_menu(lines) or parse_claude_list(lines) or (parse_agy_menu(lines) if harness == "agy" else None)
+        return None
     b = blocks[-1]
-    is_askq = askq(b)
+    is_askq, boxed = askq(b), b["start"] == box_row  # a box beside some other numbered line is not this menu's
     for o in b["options"]:
         more = " ".join(o.pop("more"))
         if more and is_askq:  # AskUserQuestion draws each option's description under its label
             o["description"] = more
         elif more:  # wrapped option text
             o["label"] += " " + more
-        if boxed and is_askq:  # with previews a digit only moves the highlight: Enter picks it
+        if boxed:  # with previews a digit only moves the highlight: Enter picks it
             o["keys"] = [o["key"], "Enter"]
     # Codex marks the highlighted option with "›" and may not take a bare digit: pick by arrows + Enter.
-    if b.get("codex"):
-        c = next(i for i, o in enumerate(b["options"]) if o["selected"])
+    c = next(i for i, o in enumerate(b["options"]) if o["selected"])
+    if harness == "codex":
         for i, o in enumerate(b["options"]):
-            n = i - c
-            o["keys"] = (["Down"] * n if n > 0 else ["Up"] * -n) + ["Enter"]
+            o["keys"] = _arrows(i - c)
             o["label"] = re.sub(r"\s{2,}", " — ", o["label"])
+    else:  # Claude pads its columns ("Opus 5.5 ✔             For complex work…"): one separator wraps better
+        for i, o in enumerate(b["options"]):
+            o["label"] = re.sub(r"\s{2,}", " · ", o["label"])
+            if len(o["key"]) > 1:  # typed, "10" is a 1 and then a 0
+                o["keys"] = _arrows(i - c)
 
     # Question: first non-empty, non-rule line above the options. Detail: the lines between
     # the dialog's top rule and the question, minus dashed rules and tips.
+    # `full`: all of the detail's rows, for the id.
     question, detail, j = "", [], b["start"] - 1
     while j >= 0 and not lines[j].strip():
         j -= 1
-    if b.get("codex"):
+    if harness == "codex":
         # Codex dialogs have no top rule: their rows are indented, the conversation's start at column 0
         # ("• …", "› …") or are its "Worked for …" row. Question: the dialog's top row; detail: the rest
         # (up to 12 rows).
@@ -1389,7 +1711,8 @@ def parse_prompt(text, harness=None):
         # show on the card, and Environment/Reason would fill them.
         body = rows[1:]
         k = next((i for i, r in enumerate(body) if r.startswith("$ ")), 0)
-        question, detail = (rows[0], (body[k:] + body[:k])[:12]) if rows else ("", [])
+        question, full = (rows[0], body[k:] + body[:k]) if rows else ("", [])
+        detail = full[:12]
     elif j >= 0 and lines[j].lstrip().startswith("│"):
         # A long AskUserQuestion question wraps onto several rows, each drawn with a "│" bar.
         rows = []
@@ -1400,29 +1723,203 @@ def parse_prompt(text, harness=None):
     elif j >= 0 and not _is_rule(lines[j].strip()) and not _is_rule(lines[j].strip(), "╌"):
         question = lines[j].strip()
         j -= 1
-    while not b.get("codex") and j >= 0 and not _is_rule(lines[j]) and not _is_rule(lines[j], "▔") and len(detail) < 8:
+    while harness != "codex" and j >= 0 and not _is_rule(lines[j]) and not _is_rule(lines[j], "▔"):
         t = lines[j].strip()
         if t and not _is_rule(t, "╌") and not t.startswith("Tip:"):
             detail.insert(0, t)
         j -= 1
+    if harness != "codex":
+        full, detail = detail, detail[-8:]
     # A dialog under a ▔ rule whose row over the options is no question (/rewind's confirmation: "The
     # code will be unchanged."): the question is its title, the first row under the rule; the detail
     # the rows after it.
     top = next((k for k in range(b["start"] - 1, -1, -1) if _is_rule(lines[k]) or _is_rule(lines[k], "▔")), None)
-    if not b.get("codex") and top is not None and _is_rule(lines[top], "▔") and not question.endswith("?"):
+    if harness != "codex" and top is not None and _is_rule(lines[top], "▔") and not question.endswith("?"):
         rows = [t for t in (l.strip() for l in lines[top + 1:b["start"]])
                 if t and not _is_rule(t, "╌") and not t.startswith("Tip:")]
         if rows:
-            question, detail = rows[0], rows[1:9]
-    nav = None if b.get("codex") else _askq_nav_row(lines, b["start"])
+            question, full, detail = rows[0], rows[1:], rows[1:9]
+    nav = None if harness == "codex" else _askq_nav_row(lines, b["start"])
     review = next((k for k in range(b["start"] - 1, nav, -1) if lines[k].strip() == "Review your answers"),
                   None) if nav is not None else None
     if review is not None:  # AskUserQuestion's last step: the answers above Submit / Cancel
         question = "Review your answers"
-        detail = [r.strip().lstrip("│").strip() for r in lines[review + 1:b["start"]] if r.strip().lstrip("│").strip()]
-    menu = {"question": question, "detail": "\n".join(detail), "options": b["options"]}
-    if preview:
+        full = detail = [r.strip().lstrip("│").strip() for r in lines[review + 1:b["start"]] if r.strip().lstrip("│").strip()]
+    menu = {"id": menu_id(question, "\n".join(full), b["options"]), "question": question, "detail": "\n".join(detail),
+            "options": b["options"]}
+    if preview and boxed:
         menu["preview"] = "\n".join(preview)  # the highlighted option's preview (it follows ↑/↓)
+    after = lines[b["end"] + 1:b["end"] + 9]
+    if harness == "codex":
+        # 0.179's /model: a "↓" row under a list that goes on below, and "enter select · esc back"
+        if after and after[0].strip() in ("↓", "↑"):
+            menu["detail"] = "\n".join(filter(None, [menu["detail"], f"{after[0].strip()} more in the screen view"]))
+        if any("esc back" in l for l in after[:4]):
+            menu["options"].append({"key": "Esc", "label": "Back", "selected": False, "keys": ["Escape"]})
+        return menu
+    # /rewind's confirmation warns under its options ("⚠ Restored files go back whole, …"): to the detail
+    warn = next((k for k, l in enumerate(after[:3]) if l.strip().startswith("⚠")), None)
+    if warn is not None:
+        rows = []
+        for l in after[warn:]:
+            if not l.strip() or re.search(r"\besc\b", l, re.I):
+                break
+            rows.append(l.strip())
+        menu["detail"] = "\n".join(filter(None, [menu["detail"], " ".join(rows)]))
+    # to the end: the note Claude adds at Max effort pushes the hint row down, and its rows stay (blank) after
+    return model_picker(menu, lines[b["end"] + 1:])
+
+
+def parse_codex_backtrack(lines):
+    """Codex's rewind (Esc Esc with an empty composer, codex-cli 0.179) is a mode, not a menu: your last
+    message is highlighted and the footer reads "Browsing transcript · ↑↓/jk scroll · ←→/hl prompts ·
+    ^t details · ↵ rewind · esc back". Its card picks with h and l (never ←: once the mode ends, ← on an
+    empty composer opens the agents list), Enter rewinds, Esc leaves it."""
+    if not any(l.lstrip().startswith("Browsing transcript · ") for l in [l for l in lines if l.strip()][-3:]):
+        return None
+    return {"question": "Rewind to a message",
+            "detail": "Enter puts the highlighted message back in Codex's composer to edit; what came after it is dropped.",
+            "options": [{"key": "⏎", "label": "Rewind to the highlighted message", "selected": True, "keys": ["Enter"]},
+                        {"key": "h", "label": "Earlier message", "selected": False, "keys": ["h"]},
+                        {"key": "l", "label": "Later message", "selected": False, "keys": ["l"]},
+                        {"key": "Esc", "label": "Cancel", "selected": False, "keys": ["Escape"]}]}
+
+
+def codex_backtrack_pick(text):
+    """The message Codex's rewind mode highlights, from its screen with colour codes (`capture-pane -e`):
+    the text it draws in reverse video ("› " + ESC[0;7m + the message), its rows joined. tmux sets an
+    attribute once and carries it over the rows after it, so the state is followed across rows. None
+    when it's off screen."""
+    rev, out = False, []
+    for row in text.split("\n"):
+        got = []
+        for part in re.split(r"(\x1b\[[0-9;:]*m)", row):
+            m = SGR_RE.fullmatch(part)
+            if not m:
+                if rev:
+                    got.append(part)
+                continue
+            ps, k = (m.group(1) or "0").split(";"), 0
+            while k < len(ps):
+                p = ps[k]
+                if p in ("", "0", "27"):
+                    rev = False
+                elif p == "7":
+                    rev = True
+                elif p in ("38", "48", "58"):  # a colour: 5;n or 2;r;g;b follow
+                    k += 2 if k + 1 < len(ps) and ps[k + 1] == "5" else 4
+                k += 1
+        t = ANSI_RE.sub("", "".join(got)).replace(" ", " ").strip()
+        if t:
+            out.append(t)
+    return " ".join(out) or None
+
+
+CODEX_RESUME_ROW_RE = re.compile(r"^  (› |  )(\S.*)$")
+
+
+def parse_codex_resume(lines):
+    """Codex's /resume picker (codex-cli 0.179): " Resume a previous session" at the top, a session per
+    row ("  › 1s ago      Reply with charlie", the others indented 4) above a rule ending in its position
+    ("──── 1 / 2 · 100% ─"), and an "enter resume … esc exit" footer. Options: each session (its last
+    column the label, the others its description; arrows from the highlighted one, then Enter), then Esc."""
+    rows = [l for l in lines if l.strip()]
+    if not rows or rows[0].strip() != "Resume a previous session" or not any("enter resume" in l for l in rows[-3:]):
+        return None
+    end = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("───")), None)  # its rows end there
+    if end is None:
+        return None
+    # a session has its age and title columns: a heading or a title's second row, one column, is no row to count
+    items = [m for m in (CODEX_RESUME_ROW_RE.match(l) for l in lines[:end])
+             if m and (m.group(1) == "› " or re.search(r"\S\s{2,}\S|^\d\S* ago$", m.group(2)))]
+    sel = next((k for k, m in enumerate(items) if m.group(1) == "› "), None)
+    if items and sel is None:  # the highlight is off screen: no way to count the arrows
+        return None
+    options = []
+    for k, m in enumerate(items):
+        cols = re.split(r"\s{2,}", m.group(2).strip())
+        options.append({"key": "", "label": cols[-1], "selected": k == sel, "description": " · ".join(cols[:-1]),
+                        "keys": _arrows(k - sel)})
+    # the detail: "No sessions yet", a typed search, the position ("1 / 2 · 100%")
+    detail = [l.strip() for l in lines[:end] if l.strip() and not CODEX_RESUME_ROW_RE.match(l) and not l.strip()
+              .startswith(("Resume a previous session", "Filter:", "Type to search"))]
+    question, at = "Resume a previous session", lines[end].strip("─ ")
+    return {"id": menu_id(question, "\n".join(detail), options),  # without the position: it moves with the highlight
+            "question": question, "detail": "\n".join(filter(None, detail + [at])),
+            "options": options + [{"key": "Esc", "label": "Close", "selected": False, "keys": ["Escape"]}]}
+
+
+CODEX_POPUP_ROW_RE = re.compile(r"^(› |  )(\S.*)$")
+
+
+def parse_codex_popup(lines):
+    """A Codex pop-up over its composer (codex-cli 0.179's start-up "Your 2026 Codex Recap"): a title, a
+    blank row, its items ("› Watch now" highlighted, the others indented 2), a blank row and a hint row
+    with "enter select" and "esc dismiss". Options: each item (arrows from the highlighted one, then
+    Enter), then Esc."""
+    h = next((i for i in range(len(lines) - 1, -1, -1)
+              if "enter select" in lines[i] and "esc dismiss" in lines[i]), None)
+    box = _codex_composer(lines)
+    # live, its hint sits right on the composer (or its rule); text in the conversation has a blank row between
+    if h is None or box is None or not (box[0] == h + 1 or box[0] == h + 2 and _is_rule(lines[h + 1])):
+        return None
+    end = h
+    while end > 0 and not lines[end - 1].strip():
+        end -= 1
+    start = end
+    while start > 0 and CODEX_POPUP_ROW_RE.match(lines[start - 1]):
+        start -= 1
+    items = [CODEX_POPUP_ROW_RE.match(l) for l in lines[start:end]]
+    sel = next((k for k, m in enumerate(items) if m.group(1) == "› "), None)
+    if sel is None:
+        return None
+    title = next((l.strip() for l in reversed(lines[:start]) if l.strip()), "")
+    options = [{"key": "", "label": m.group(2).strip(), "selected": k == sel,
+                "keys": _arrows(k - sel)} for k, m in enumerate(items)]
+    return {"question": title, "detail": "", "options": options + [
+        {"key": "Esc", "label": "Dismiss", "selected": False, "keys": ["Escape"]}]}
+
+
+CLAUDE_EFFORT_RE = re.compile(r"^\s*\S\s+(\S.*?) effort(?: \(default\))?\s+←/→ to adjust$")
+
+
+def model_picker(menu, rows):
+    """Claude's /model (2.1.353) as a card that sets both the model and its effort before it closes: a model's
+    digit picks it and closes the menu, so its option's keys only move the highlight there (none for the
+    highlighted one); `effort` is the level, which ← and → move, and `apply` what ends it. Any other menu:
+    as it was."""
+    level = next((m[1] for m in map(CLAUDE_EFFORT_RE.match, rows) if m), None)
+    if not level:
+        return menu
+    sel = next(i for i, o in enumerate(menu["options"]) if o["selected"])
+    for i, o in enumerate(menu["options"]):
+        o["keys"] = ["Down"] * (i - sel) if i > sel else ["Up"] * (sel - i)
+    menu["effort"] = level
+    menu["apply"] = [{"key": "⏎", "label": "Save as default", "selected": True, "keys": ["Enter"]}]
+    if any("s to use this session only" in l for l in rows):
+        menu["apply"].insert(0, {"key": "s", "label": "This session only", "selected": False, "keys": ["s"]})
+    return menu
+
+
+def with_effort(menu, rows):
+    """agy's model menu's effort control, from the rows under its list: "Effort  ◂  ●━━◉──○──○  ▸" over a
+    "low medium high xhigh" row (agy 1.6.1, ◉ the current level). The card gets the level first in its
+    detail and two buttons, ← and →, which move it (no Enter: the menu stays open). No control: the menu
+    as it was."""
+    level = None
+    for i, l in enumerate(rows):
+        t = l.strip()
+        if t.startswith("Effort") and "◂" in t and i + 1 < len(rows):
+            marks, names = [c for c in t if c in "●◉○"], rows[i + 1].split()
+            if "◉" in marks and len(names) == len(marks):
+                level = names[marks.index("◉")]
+        if level:
+            break
+    if not level:
+        return menu
+    menu["detail"] = "\n".join(filter(None, [f"Effort: {level}", menu["detail"]]))
+    menu["options"] += [{"key": "←", "label": "Less effort", "selected": False, "keys": ["Left"]},
+                        {"key": "→", "label": "More effort", "selected": False, "keys": ["Right"]}]
     return menu
 
 
@@ -1432,7 +1929,7 @@ LIST_MORE_RE = re.compile(r"^[↑↓] \d+ more$")  # a scrolled list's hint abov
 
 def parse_claude_list(lines):
     """Claude's unnumbered pickers (Claude Code 2.1.332): the trust prompt ("Accessing workspace:" over
-    " ❯ No, exit" / "   Yes, I trust this folder") and /rewind's list of your messages. "❯ " at column
+    " ❯ No, exit" / "   Yes, I trust this folder"), /rewind's list of your messages and /resume's sessions. "❯ " at column
     1-4 marks the highlighted item and the others start 2 columns further in; echoed messages start at
     column 0, so they never match, and the list must be live (_is_live_menu). Items are single rows,
     unless blank rows separate them (/rewind): then an item's first row is its label and the rows right
@@ -1442,7 +1939,7 @@ def parse_claude_list(lines):
     dialog's first row under its rule; detail: the rows after it."""
     c = next((i for i in range(len(lines) - 1, -1, -1) if LIST_CURSOR_RE.match(lines[i])), None)
     if c is None:
-        return None
+        return _empty_picker(lines)
     col = len(LIST_CURSOR_RE.match(lines[c]).group(1)) + 2
 
     def row(i):
@@ -1458,34 +1955,74 @@ def parse_claude_list(lines):
             (row(end + 3) and more(end + 3) and not (lines[end + 1] + lines[end + 2]).strip()):
         end += 1 if row(end + 1) else 2 if row(end + 2) else 3
     gaps = any(not lines[i].strip() for i in range(start, end + 1))
-    if (gaps and c > start and lines[c - 1].strip() and not more(c - 1)) or not _is_live_menu(lines, end):
+    if (gaps and c > start and lines[c - 1].strip() and not more(c - 1)) or not _is_live_menu(lines, start, end):
         return None  # the cursor inside a multi-row item: an unknown layout
+    top = next((k for k in range(start - 1, -1, -1) if _is_rule(lines[k]) or _is_rule(lines[k], "▔")), None)
+
+    def wrapped(i):  # the row's first word wouldn't have fitted on the row above: that label goes on here
+        return top is not None and i not in (start, c) and \
+            len(lines[i - 1]) + 1 + len(lines[i].split()[0]) > len(lines[top]) - 4
     items, hints = [], []
     for i in range(start, end + 1):
         if more(i):
             hints.append(lines[i].strip())
         elif not lines[i].strip():
             continue
+        elif not gaps and wrapped(i) and items:
+            items[-1][1] += " " + lines[i].strip()
         elif not gaps or i == start or not lines[i - 1].strip() or more(i - 1):
             items.append([i == c, lines[i][col:].strip()])
         else:
             items[-1].append(lines[i][col:].strip())
-    if len(items) < 2:
+    if gaps:  # /resume heads its list with the folder's name, a row with no description; /rewind's (current) ends it
+        items = [it for k, it in enumerate(items) if len(it) > 2 or it[0] or k == len(items) - 1]
+    # One item is a list too in a dialog (under a ▔ rule): /resume with one other session in the folder
+    if len(items) < (1 if top is not None and _is_rule(lines[top], "▔") else 2):
         return None
     sel = next(k for k, it in enumerate(items) if it[0])
     options = []
     for k, (selected, label, *desc) in enumerate(items):
-        n = k - sel
-        o = {"key": "", "label": label, "selected": selected, "keys": (["Down"] * n if n > 0 else ["Up"] * -n) + ["Enter"]}
+        o = {"key": "", "label": label, "selected": selected, "keys": _arrows(k - sel)}
         if desc:
             o["description"] = " ".join(desc)
         options.append(o)
     above, j = [], start - 1
-    while j >= 0 and not _is_rule(lines[j]) and not _is_rule(lines[j], "▔") and len(above) < 8:
-        if lines[j].strip():
+    while j >= 0 and not _is_rule(lines[j]) and not _is_rule(lines[j], "▔"):
+        if lines[j].strip() and not lines[j].lstrip().startswith("⌕"):  # /resume's search box
             above.insert(0, lines[j].strip())
         j -= 1
-    return {"question": above[0] if above else "", "detail": "\n".join(above[1:] + hints), "options": options}
+    full, above = above, above[-8:]
+    return {"id": menu_id("", "\n".join(full), options), "question": above[0] if above else "", "detail": "\n".join(above[1:] + hints), "options": options}
+
+
+def _claude_dialog(lines):
+    """The row of Claude's dialog (its ▔ rule) when nothing else is below it in place of the input box, else None."""
+    top = max((i for i, l in enumerate(lines) if _is_rule(l, "▔")), default=None)
+    return None if top is None or _input_box_below(lines, top) else top
+
+
+def _empty_picker(lines):
+    """A Claude picker with nothing to pick (Claude Code 2.1.353's /resume in a folder with no other
+    session: "No sessions in this project yet" under its ⌕ search box, then "… · esc to close"): a card
+    with one button, Esc, so it can be closed from the chat."""
+    top = _claude_dialog(lines)
+    rows = [l.strip() for l in lines[top + 1:] if l.strip()] if top is not None else []
+    if not any(r.startswith("⌕") for r in rows) or not any(re.search(r"\besc to\b", r, re.I) for r in rows):
+        return None
+    body = [r for r in rows if not r.startswith("⌕") and not re.search(r"\besc to\b|\bctrl\+", r, re.I)]
+    return {"question": body[0] if body else "", "detail": "\n".join(body[1:9]),
+            "options": [{"key": "Esc", "label": "Close", "selected": False, "keys": ["Escape"]}]}
+
+
+# Claude's rewind "Summarize from here" works inside its dialog: "✻ Summarizing…" over "esc to cancel"
+DIALOG_BUSY_RE = re.compile(r"^\s*\S \S[^()]*…$")
+
+
+def dialog_busy(lines):
+    """Claude's busy row inside a dialog (DIALOG_BUSY_RE) without its glyph, else None."""
+    top = _claude_dialog(lines)
+    row = next((l for l in lines[top + 1:] if DIALOG_BUSY_RE.match(l)), None) if top is not None else None
+    return row.strip().split(None, 1)[1] if row else None
 
 
 AGY_BUSY_RE = re.compile(r"^[\u2800-\u28ff]\s{2}(\S.*)$")  # agy's braille spinner, 2 spaces, then its status
@@ -1497,7 +2034,7 @@ AGY_PAGE_RE = re.compile(r"^\[\d+-\d+ of \d+ items?\]$")  # a scrolled list's po
 def parse_agy_menu(lines):
     """Find an agy menu on screen: an approval ("Run this command?" over "> 1. Yes, run command",
     "  2. …"), the trust prompt, /model, /rewind's picker (each message over its "    (5m ago)" row, the
-    option's description, and a blank row; its "[8-12 of 12 items]" goes to the detail). agy marks the highlighted item with "> " at column 0 (others
+    option's description, and a blank row; its "[8-12 of 12 items]" goes to the detail), /resume (the list starts under its "Type to search conversations..." box; the rows over that are its header). agy marks the highlighted item with "> " at column 0 (others
     are indented two spaces) and puts a hint row with "↑/↓ Navigate" under the list. Not the slash
     command list shown while you type (its hint has "tab Complete"), and not agy's echo of your
     messages ("> …", with no hint under them). A long numbered option wraps onto a row at column 0.
@@ -1506,47 +2043,68 @@ def parse_agy_menu(lines):
     hint = next((i for i in range(len(lines) - 1, -1, -1) if "↑/↓ Navigate" in lines[i]), None)
     if hint is None or "tab Complete" in lines[hint]:
         return None
-    # agy draws inline: a menu you closed stays in its output, above its input box (">" under a rule,
-    # another rule under it, a few rows down once a draft wraps). A live one replaces that box or sits
-    # below it.
-    if any((lines[k] == ">" or lines[k].startswith("> ")) and _is_rule(lines[k - 1])
-           and any(_is_rule(r) for r in lines[k + 1:k + 7]) for k in range(hint + 1, len(lines))):
+    # agy draws inline: a menu you closed stays in its output, above its input box (">" between rules, a
+    # few rows down once a draft wraps). A live one replaces that box or sits below it, with only a footer
+    # under its hint: more than that is a newer dialog.
+    if _input_box(lines[hint + 1:], ">") or not _agy_footer_only(lines[hint + 1:]):
         return None
     end = hint
     while end > 0 and not lines[end - 1].strip():
         end -= 1
-    cur = next((i for i in range(end - 1, max(-1, end - 40), -1) if lines[i].startswith("> ")), None)
+
+    def num(i):  # a numbered row's number, else None
+        m = AGY_NUM_RE.match(lines[i][2:]) if lines[i][:2] in ("> ", "  ") else None
+        return int(m.group(1)) if m else None
+    top = end
+    while top > 0 and lines[top - 1].strip():
+        top -= 1
+    # a numbered row first: a command wrapped at its ">" starts a row like the cursor ("> now2.txt'")
+    cur = next((i for i in range(end - 1, top - 1, -1) if lines[i].startswith("> ") and num(i)), None)
+    if cur is None:
+        cur = next((i for i in range(end - 1, max(-1, end - 40), -1) if lines[i].startswith("> ")), None)
     if cur is None:
         return None
 
+    def search(t):  # /model's "Search:", /resume's "Type to search conversations...": the list starts under it
+        return t == "Search:" or t.startswith("Type to search")
+
     def item(l):
         t = l.strip()
-        return AGY_ITEM_RE.match(l) and t and t != "Search:" and "◂" not in l and t.strip("─") and not AGY_PAGE_RE.match(t)
-
-    def wrapped(i):  # a numbered label's second row: at column 0, under an item row
-        return numbered and lines[i].strip() and not lines[i].startswith(" ") and i > 0 and item(lines[i - 1])
+        return AGY_ITEM_RE.match(l) and t and not search(t) and "◂" not in l and t.strip("─") and not AGY_PAGE_RE.match(t)
 
     def sub(i):  # a spaced list's detail row under an item: "    (5m ago)"
         return 0 <= i < len(lines) and lines[i].startswith("    ") and lines[i].strip().strip("─")
-    numbered = bool(AGY_NUM_RE.match(lines[cur][2:]))
+    numbered = num(cur) is not None
     # /rewind's picker: each item a label row, a detail row under it, then a blank row
     spaced = sub(cur + 1) or (cur > 1 and not lines[cur - 1].strip() and sub(cur - 2))
     start = cur
-    while start > 0 and (item(lines[start - 1]) or wrapped(start - 1)
-                         or spaced and (sub(start - 1) or not lines[start - 1].strip())):
+    while numbered and num(start) > 1:  # up to option 1, past labels wrapped onto rows at column 0
+        i = start - 1
+        while i > 0 and num(i) is None and lines[i].strip() and not lines[i].startswith(" "):
+            i -= 1
+        if i < 0 or num(i) != num(start) - 1:
+            break
+        start = i
+    while not numbered and start > 0 and (item(lines[start - 1])
+                                          or spaced and (sub(start - 1) or not lines[start - 1].strip())):
         start -= 1
     rows = []  # [row index, label, detail rows]
     for i in range(start, end):
         l = lines[i]
-        if item(l) and (not numbered or AGY_NUM_RE.match(l[2:])):
+        if item(l) and (not numbered or num(i)):
+            if numbered and rows and num(i) != num(rows[-1][0]) + 1:
+                return None  # another list begins: not one menu
             rows.append([i, l[2:].strip(), []])
         elif numbered and rows and l.strip() and not l.startswith(" "):
             rows[-1][1] += " " + l.strip()  # a wrapped label
         elif spaced and rows and sub(i):
             rows[-1][2].append(l.strip())  # a spaced item's detail: its description
         elif i > cur and not (spaced and not l.strip()):
+            # under the list only its effort slider or page row, indented; else the live dialog is a newer one
+            if any(r.strip() and (numbered or not r.startswith(" ")) for r in lines[i:end]):
+                return None
             break
-    if len(rows) < 2:
+    if len(rows) < 2 or not numbered and not spaced and {1, 2} <= {num(i) for i, _, _ in rows}:  # numbered, its cursor unknown
         return None
     c = next((k for k, (i, _, _) in enumerate(rows) if i == cur), None)
     if c is None:  # the "> " row isn't a menu item (a slider row, a search box): no menu
@@ -1554,29 +2112,46 @@ def parse_agy_menu(lines):
     options = []
     for k, (_, label, desc) in enumerate(rows):
         m = AGY_NUM_RE.match(label) if numbered else None
-        n = k - c
         options.append({"key": m.group(1) if m else "", "label": re.sub(r"\s{2,}", " — ", m.group(2) if m else label),
-                        "selected": k == c, "keys": (["Down"] * n if n > 0 else ["Up"] * -n) + ["Enter"]})
+                        "selected": k == c, "keys": _arrows(k - c)})
         if desc:
             options[-1]["description"] = " ".join(desc)
     above, j = [], start - 1
-    while j >= 0 and not _is_rule(lines[j]) and len(above) < 8:
+    while j >= 0 and not _is_rule(lines[j]):
         t = lines[j].strip()
-        if t and t != "Search:" and t.strip("─"):
+        if t and not search(t) and t.strip("─"):
             above.insert(0, t)
         j -= 1
+    mid = menu_id("", "\n".join(above), options)  # without the page and the effort: they change under the highlight
+    above = above[-8:]
     page = [t for t in (l.strip() for l in lines[start:end]) if AGY_PAGE_RE.match(t)]  # "[8-12 of 12 items]"
-    return {"question": above[-1] if above else "", "detail": "\n".join(above[:-1] + page), "options": options}
+    # A heading a blank row apart from the list is a title, maybe over a subtitle (1.6.1's Esc Esc picker:
+    # "Rewind Conversation (chat only)" / "Workspace and artifact files are left untouched."): the title
+    # is the question. Rows right on the list ("Run this command?") are the question themselves.
+    titled = not lines[rows[0][0] - 1].strip()
+    question = (above.pop(0) if titled else above.pop()) if above else ""
+    return with_effort({"id": mid, "question": question, "detail": "\n".join(above + page), "options": options}, lines[cur:hint])
 
 
 CLAUDE_QUEUED_RE = re.compile(r"^\s*⎿\s+Queued\b")
 
 
 def claude_pending(plain):
-    """Claude's queued messages as its screen shows them, top to bottom: each "❯ <text>" row right
-    above a "⎿  Queued · ctrl+x ctrl+s to send now" row. Only their first row."""
-    return [plain[i - 1].lstrip()[1:].strip() for i in range(1, len(plain))
-            if CLAUDE_QUEUED_RE.match(plain[i]) and plain[i - 1].lstrip().startswith("❯")]
+    """Claude's queued messages as its screen shows them, top to bottom, only their first row: the
+    "❯ <text>" blocks, a blank row between them, up from the "⎿  Queued · ctrl+x ctrl+s to send now" row,
+    which only the last one has. A message just delivered can sit right above them and look the same, so
+    the list may start with some that aren't queued."""
+    end = next((i for i in range(len(plain) - 1, 0, -1) if CLAUDE_QUEUED_RE.match(plain[i])), None)
+    out = []
+    while end:
+        top = end
+        while top > 0 and plain[top - 1].strip():
+            top -= 1
+        if not plain[top].lstrip().startswith("❯"):
+            break
+        out.insert(0, plain[top].lstrip()[1:].strip())
+        end = top - 1
+    return out
 
 
 AGY_QUEUED_RE = re.compile(r"^\s*▸ (.*) \(alt\+m to send immediately\)\s*$")
@@ -1638,31 +2213,35 @@ def parse_pi_menu(lines):
         start -= 1
     while end + 1 < len(lines) and is_item(lines[end + 1]):
         end += 1
-    if not any("Enter" in l and "·" in l for l in lines[end + 1:end + 8]):
-        return None  # no key-hint footer: an arrow in ordinary output, not a menu
+    hint = next((i for i in range(end + 1, min(len(lines), end + 8)) if "Enter" in lines[i] and "·" in lines[i]), None)
+    # No key-hint footer: an arrow in ordinary output, not a menu. A live one takes the editor's place, with
+    # one rule under its hint.
+    if hint is None or _pi_editor(lines) or any(map(_is_rule, lines[end + 1:hint])) \
+            or sum(map(_is_rule, lines[hint + 1:])) > 1:
+        return None
 
     options = []
     for i in range(start, end + 1):
         label = re.sub(r"^(→\s*)?(✓\s*)?", "", lines[i].strip())
         label = re.sub(r"\s{2,}", " — ", label)
-        n = i - c
-        keys = (["Down"] * n if n > 0 else ["Up"] * -n) + ["Enter"]
-        options.append({"key": "", "label": label, "selected": i == c, "keys": keys})
+        options.append({"key": "", "label": label, "selected": i == c, "keys": _arrows(i - c)})
 
     # Question and detail: the text between the rule above and the list, minus pi's "> " filter line.
     above = []
     j = start - 1
-    while j >= 0 and not _is_rule(lines[j]) and len(above) < 8:
+    while j >= 0 and not _is_rule(lines[j]):
         t = lines[j].strip()
         if t and t != ">" and not t.startswith("> "):
             above.insert(0, t)
         j -= 1
-    return {"question": above[0] if above else "", "detail": "\n".join(above[1:]), "options": options}
+    full, above = above, above[-8:]
+    return {"id": menu_id("", "\n".join(full), options), "question": above[0] if above else "", "detail": "\n".join(above[1:]), "options": options}
 
 
 # pi draws its busy indicator inside the rule above the editor: "── ⠧ Working ──────",
 # "── ⠋ Compacting context... (Esc to cancel) ──", "Retrying (1/3) in 5s...", "Summarizing branch...".
-PI_STATUS_RE = re.compile(r"^─{2,} (\S) (.*?)(?: ─+)?$")
+# its spinner glyph is no letter or digit: Codex's /resume picker draws "──── 1 / 2 · 100% ─"
+PI_STATUS_RE = re.compile(r"^─{2,} ([^\w\s]) (.*?)(?: ─+)?$")
 
 
 PI_PENDING_HINT_RE = re.compile(r"^\s*↳ .* to edit all queued messages\s*$")
@@ -1928,7 +2507,7 @@ def codex_pending(plain):
     return first, texts
 
 
-def _live_start(plain, end, last_user, marker):
+def _live_start(plain, end, last_user, marker, newest=False):
     """Where an agent's turn in progress starts on screen (Codex, agy): (row, anchored).
 
     Just below the echo of your last message, a row starting with `marker` whose text begins that
@@ -1939,7 +2518,8 @@ def _live_start(plain, end, last_user, marker):
     wrapped rows of an echo whose first row scrolled away. Only rows above `end` count. Markdown
     markers (* ` _ ~) don't count: Codex draws your **bold** and `code` styled, without them.
     `anchored`: that echo is on screen below the top row (which may be Codex's pinned copy), so the
-    screen holds the whole turn."""
+    screen holds the whole turn. `newest` (Codex): an echo below the one matched is a message newer than
+    the session file has yet (it's read a moment after Codex draws it): below that one, and its rows."""
     echoes = [i for i in range(end - 1, -1, -1) if plain[i].startswith(marker)]
     flat = lambda t: _squash(re.sub(r"[*`_~]", "", t or ""))
     u = flat(last_user)
@@ -1948,6 +2528,11 @@ def _live_start(plain, end, last_user, marker):
         r = flat(IMAGE_MARK_RE.sub("", plain[i][len(marker):])).removesuffix("…").rstrip()
         return bool(r) and u.startswith(r)
     hit = next((i for i in echoes if begins(i)), None)
+    if newest and hit is not None and echoes[0] > hit:
+        start = echoes[0] + 1
+        while start < end and plain[start].strip():
+            start += 1  # the rest of that message: up to the blank row under it
+        return start, True
     anchored = hit is not None and hit > 0
     if hit is None:
         hit = echoes[0] if echoes else -1
@@ -1986,7 +2571,7 @@ def codex_live(text, last_user):
     plain = [ANSI_RE.sub("", l).replace(" ", " ").rstrip() for l in lines]
     box = max((i for i, r in enumerate(plain) if r.startswith("›")), default=len(plain))
     end = min([box, codex_pending(plain[:box])[0]] + [i for i in range(box) if CODEX_BUSY_RE.search(plain[i])])
-    start, anchored = _live_start(plain, end, last_user, "›")
+    start, anchored = _live_start(plain, end, last_user, "›", newest=True)
     while start < end and not plain[start].strip():
         start += 1
     while end > start and (not plain[end - 1].strip() or _is_rule(plain[end - 1])):  # 0.177: a rule above the input box
@@ -2000,7 +2585,7 @@ def parse_status(text, harness=None):
     for line in reversed(_normalize_screen(text)):
         if WORKING_RE.match(line):
             return line.strip().split(None, 1)[1] if len(line.split()) > 1 else line.strip()
-        m = PI_STATUS_RE.match(line)
+        m = PI_STATUS_RE.match(line) if harness in (None, "pi") else None
         if m and m.group(2).strip("─ "):
             return m.group(2).strip()
         m = AGY_BUSY_RE.match(line) if harness == "agy" else None
@@ -2011,7 +2596,7 @@ def parse_status(text, harness=None):
             if len(text) > 2 and not text[0].isalnum() and text[1] == " ":
                 text = text[2:]
             return text.split(" · ")[0].strip()
-    return None
+    return dialog_busy(_normalize_screen(text)) if harness in (None, "claude") else None
 
 
 def classify_screen_state(text, harness="claude"):
@@ -2022,9 +2607,12 @@ def classify_screen_state(text, harness="claude"):
       The input box stays visible while Claude works, so this must come before idle.
     - A dialog drawn under a "▔▔▔" rule in place of the input box (2.1.332: the Settings dialog of
       /cost, /status, /config; /rewind's is a menu, caught above) → waiting, as Claude's own sessions
-      record says ("waiting", "dialog open"): it holds the agent until you close it.
-    - Input box: ❯ line between two ─ rules → idle
+      record says ("waiting", "dialog open"): it holds the agent until you close it. With a busy row in
+      it ("✻ Summarizing…", rewind's "Summarize from here") → working.
+    - Input box (_input_box: ❯ and the rows its text goes on to, between two ─ rules) → idle
     - Otherwise → unknown
+
+    pi, Codex and agy: a menu → waiting, the busy row → working, the input box (_shows_input) → idle, else unknown.
 
     Claude draws the input box's ❯ followed by U+00A0 (NO-BREAK SPACE). _normalize_screen turns that
     into a plain space, so here it reads like a menu cursor's "❯ "; the two are told apart by the rules
@@ -2035,22 +2623,16 @@ def classify_screen_state(text, harness="claude"):
     if parse_prompt(text, harness) is not None:
         return "waiting"
 
-    if harness in ("pi", "codex", "agy"):  # a menu is up → waiting; busy line → working; else idle
-        return "working" if parse_status(text, harness) else "idle"
+    if harness in ("pi", "codex", "agy"):  # a menu we can't read must not look idle: only a known input box does
+        return "working" if parse_status(text, harness) else "idle" if _shows_input(normalized, harness) else "unknown"
 
     if "esc to interrupt" in text.lower() or any(WORKING_RE.match(l) for l in normalized):
         return "working"
 
-    dialog = max((i for i, l in enumerate(normalized) if _is_rule(l, "▔")), default=None)
-    if dialog is not None and not _input_box_below(normalized, dialog):
-        return "waiting"
+    if _claude_dialog(normalized) is not None:
+        return "working" if dialog_busy(normalized) else "waiting"
 
-    for i in range(1, len(normalized) - 1):
-        line = normalized[i]
-        if (line == "❯" or line.startswith("❯ ")) and _is_rule(normalized[i - 1]) and _is_rule(normalized[i + 1]):
-            return "idle"
-
-    return "unknown"
+    return "idle" if _input_box(normalized) is not None else "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -2095,7 +2677,7 @@ def list_panes(session=None):
     """List tmux panes, returning a list of pane dicts: every session's, or only `session`'s.
     [] when no tmux server is running or that session doesn't exist (any more); PaneListError when
     the listing failed for any other reason."""
-    args = ("list-panes", "-s", "-t", f"={session}") if session else ("list-panes", "-a")
+    args = ("list-panes", "-s", "-t", tmux_arg(f"={session}")) if session else ("list-panes", "-a")
     try:
         raw = tmux_run(*args, "-F", PANE_FORMAT)
     except RuntimeError as e:
@@ -2106,15 +2688,27 @@ def list_panes(session=None):
     registry = load_registry()
     pi_registry = load_registry("pi")
     procs = proc_snapshot()
-    panes = []
+    rows = {}  # by pane id: a window linked into several sessions (or a session group) is listed in each
     for line in raw.splitlines():
-        if not line.strip():
-            continue
         parts = line.split("\t")
-        if len(parts) < 12:
-            continue
+        if len(parts) >= 12:
+            rows.setdefault(parts[0], parts)
+    tops = {}  # pane id -> its agent's (pid, name)
+    for pane_id, parts in rows.items():
+        pid = int(parts[11]) if parts[11].isdigit() else 0
+        tops[pane_id] = find_agent_process(pid, procs) if pid else (None, None)
+    pi_files = share_pi_files([pid for pid, name in tops.values() if name == "pi"], pi_registry)
+    _listing.screens = capture_screens([i for i, (_, name) in tops.items() if name or rows[i][7] == "claude"])
+    try:
+        return _list_rows(rows, tops, registry, pi_registry, pi_files, procs)
+    finally:
+        _listing.screens = {}
 
-        pane_id = parts[0]
+
+def _list_rows(rows, tops, registry, pi_registry, pi_files, procs):
+    """list_panes' second half: the pane dicts for tmux's `rows`."""
+    panes = []
+    for pane_id, parts in rows.items():
         pane_pid = int(parts[11]) if parts[11].isdigit() else 0
         pane_cwd = parts[6]
         pane_cmd = parts[7]
@@ -2122,7 +2716,7 @@ def list_panes(session=None):
         # Determine Claude info
         claude_info = None
         agent_pid = None
-        top_pid, top = find_agent_process(pane_pid, procs) if pane_pid else (None, None)
+        top_pid, top = tops[pane_id]
         if pane_cmd == "claude" or top == "claude":
             agent_pid = pane_pid if procs[1].get(pane_pid) == "claude" else find_named_process(pane_pid, "claude", procs)
             claude_info = find_claude_session(pane_id, pane_pid, pane_cwd, registry, procs)
@@ -2138,7 +2732,7 @@ def list_panes(session=None):
             pi_pid, codex_pid, agy_pid = (top_pid if top == n else None for n in ("pi", "codex", "antigravity"))
             agent_pid = top_pid
             if pi_pid:
-                claude_info = find_pi_session(pi_pid, pi_registry, pane_id)
+                claude_info = find_pi_session(pi_pid, pi_registry, pane_id, pi_files)
             elif codex_pid:
                 claude_info = find_codex_session(codex_pid, pane_id, procs)
             elif agy_pid:
@@ -2279,7 +2873,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)
 
 
 SNAP_INFO = ("#{cursor_x},#{cursor_y},#{pane_width},#{pane_height},#{alternate_on},#{history_size},"
-             "#{history_limit},#{mouse_any_flag}#{mouse_standard_flag}#{mouse_button_flag}")
+             "#{history_limit},#{mouse_any_flag}#{mouse_standard_flag}#{mouse_button_flag},#{pane_current_command}")
 
 
 def snapshot_pane(pane_id, scrollback=0, history=0):
@@ -2310,7 +2904,7 @@ def snapshot_pane(pane_id, scrollback=0, history=0):
         if not sep:
             raise RuntimeError("unexpected tmux output for a snapshot")
     text = rest
-    parts = first[len(mark) + 1:].strip().split(",")
+    parts = first[len(mark) + 1:].strip().split(",", 8)
     cx, cy, w, h = 0, 0, 80, 24
     alt, hist, limit, mouse = False, 0, 0, False
     if len(parts) >= 4:
@@ -2331,6 +2925,7 @@ def snapshot_pane(pane_id, scrollback=0, history=0):
         "mouse": mouse,
         "historySize": hist,
         "historyLimit": limit,
+        "cmd": parts[8] if len(parts) > 8 else "",
         **({"historyText": hist_text} if hist_text is not None else {}),
     }
 
@@ -2374,7 +2969,7 @@ def _type_command(pane_id, cmd):
     runs, so it hasn't asked for bracketed paste, and tmux adds the paste markers only for a program
     that has; the lines would arrive unbracketed and run one by one all the same."""
     if pane_id and isinstance(cmd, str) and cmd.strip():
-        tmux_run("send-keys", "-t", pane_id, "-l", "--", cmd.strip())
+        tmux_run("send-keys", "-t", pane_id, "-l", "--", tmux_arg(cmd.strip()))
         tmux_run("send-keys", "-t", pane_id, "Enter")
 
 
@@ -2502,6 +3097,40 @@ def truncate(s, limit):
     return s[:limit] + "…", True
 
 
+SLASH_NAME_RE = re.compile(r"<command-name>\s*(.*?)\s*</command-name>", re.S)
+SLASH_ARGS_RE = re.compile(r"<command-args>(.*)</command-args>", re.S)
+# A whole command record: nothing but tagged fields; only the arguments may hold a "<" themselves.
+SLASH_RECORD_RE = re.compile(r"\s*(?=<command-)(?:<([a-z-]+)>[^<]*</\1>\s*)*(?:<command-args>.*</command-args>\s*)?", re.S)
+# Session commands stay hidden: /clear starts the new file, whose chat must stay empty for the intro card.
+SLASH_HIDDEN = {"/clear", "/new", "/resume", "/exit", "/quit"}
+
+
+def slash_command(text):
+    """A slash command as typed ("/review src/a.py") from the record Claude Code writes for it:
+    `<command-message>…</command-message><command-name>/review</command-name><command-args>src/a.py
+    </command-args>`. None for any other text (a prompt that quotes such tags too) and for SLASH_HIDDEN.
+    The skill's expansion comes after it as a meta record."""
+    if not isinstance(text, str) or not SLASH_RECORD_RE.fullmatch(text):
+        return None
+    name = SLASH_NAME_RE.search(text)
+    if not name or not name.group(1):
+        return None
+    if name.group(1) in SLASH_HIDDEN:
+        return None
+    args = SLASH_ARGS_RE.search(text)
+    return f"{name.group(1)} {args.group(1).strip() if args else ''}".strip()
+
+
+BASH_INPUT_RE = re.compile(r"\s*<bash-input>(.*?)</bash-input>\s*", re.S)
+BASH_OUTPUT_RE = re.compile(r"\s*<bash-stdout>(.*?)</bash-stdout>\s*(?:<bash-stderr>(.*?)</bash-stderr>\s*)?", re.S)
+
+
+def bash_output(text):
+    """What a command typed as `! cmd` in Claude printed (stdout, then stderr) from the record after it, else None."""
+    m = BASH_OUTPUT_RE.fullmatch(text)
+    return "\n".join(filter(None, (ANSI_RE.sub("", p or "").strip("\n") for p in m.groups()))) if m else None
+
+
 def is_system_injected(text):
     """Check if a user text string is system-injected."""
     if not isinstance(text, str):
@@ -2509,7 +3138,7 @@ def is_system_injected(text):
     stripped = text.strip()
     if stripped.startswith("<system-reminder>"):
         return True
-    if stripped.startswith("<command-") or stripped.startswith("<local-command-"):
+    if SLASH_RECORD_RE.fullmatch(stripped) or stripped.startswith("<local-command-"):
         return True
     return False
 
@@ -2576,10 +3205,12 @@ EDITOR_LINK_RE = re.compile(r"^(?:vscode|vscode-insiders|cursor|windsurf)://file
 
 def resolve_file_link(target, base):
     """(absolute path, line or None) for a link target as agents write it: `file://` (percent-decoded,
-    host ignored), an editor's `vscode://file/…` (also cursor, windsurf), absolute, `~`, or relative to
+    host ignored), an editor's `vscode://file/…` (also cursor, windsurf), `sandbox:/…`, absolute, `~`, or relative to
     folder `base`. A `#fragment` is dropped (`#L12`, `#L12-L20`, `#L12C3` give the line), and so is a
     `:12` or `:12:5` line suffix."""
     t = EDITOR_LINK_RE.sub("file://", target.strip(), 1)
+    if t[:8].lower() == "sandbox:":  # ChatGPT's download links, which Codex writes too: sandbox:/abs/path
+        t = t[8:]
     if t[:5].lower() == "file:":
         u = urllib.parse.urlsplit(t)
         t, frag = urllib.parse.unquote(u.path), u.fragment
@@ -2675,13 +3306,19 @@ class TranscriptNormalizer:
         self._parents = {}   # entry uuid -> parent uuid
         self._order = []     # main-chain entry uuids in file order
         self._side = set()   # sidechain (subagent) entries, always shown
+        self._reply_ids = {}  # Claude entry uuid -> the message.id of the reply it is part of (its tool results too)
         self.branched = False  # set when a new prompt continued from an older entry
+        # (leaf, cut): a Claude rewind seen on screen (rewind_to) ends the branch at `cut` while `leaf`
+        # is still the newest entry; cut "" leaves no message
+        self.head = None
+        self._user_texts = {}  # entry uuid -> your message's text (main chain, newest 500), for rewind_to
         self.last_user = None  # text of the newest user message (anchors pi's live block)
         self.tail_more = False  # set by read_tail(): older messages exist than it returned
         self.queued = []  # Claude: messages typed while it works, not yet delivered (queue-operation lines)
         self.model = None   # the newest model and effort/thinking level the file records (see _note_model)
         self.effort = None
         self.line_errors = []  # exceptions from lines that failed to normalize in the last read (skipped)
+        self._ino = None  # the file read_tail read: another one moved over it is reloaded
         self.end_limit = None  # read_tail/read_before: only the file's first end_limit bytes (a Codex base segment)
 
     def note_entry(self, uuid, parent, sidechain=False, prompt=False):
@@ -2691,38 +3328,74 @@ class TranscriptNormalizer:
 
         The parent need not be one this normalizer has seen: after read_tail() only the window's
         entries are known, and a rewind to a message further back points outside it. A prompt with
-        no parent, or the first main-chain entry seen, is never a rewind."""
+        no parent, or the first main-chain entry seen, is never a rewind. Any new entry after a rewind
+        seen on screen (`head`) reloads too: the follower sent the cut branch."""
         if sidechain:
             self._side.add(uuid)
         else:
-            if prompt and parent and self._order and parent != self._order[-1]:
+            if (prompt and parent and self._order and parent != self._order[-1]) or self._branch_end() != (
+                    self._order[-1] if self._order else None):
                 self.branched = True
             self._order.append(uuid)
         self._parents[uuid] = parent
 
+    def _branch_end(self):
+        """The entry the current branch ends at: the newest, or the cut of a rewind seen on screen."""
+        if self.head and self._order and self._order[-1] == self.head[0]:
+            return self.head[1]
+        return self._order[-1] if self._order else None
+
+    def rewind_to(self, text):
+        """Claude's rewind ("Restore conversation", Claude Code 2.1.353) goes back to before one of your
+        messages and puts its text back in the input line, writing nothing to the transcript. Given the
+        input line's text: the newest message on the current branch with that text (spaces ignored, as
+        Claude wraps it) cuts the branch at its parent (`head`). Returns that message's text, else None."""
+        key = "".join(text.split())
+        u, seen = self._branch_end(), set()
+        while key and u and u not in seen:
+            seen.add(u)
+            if "".join(self._user_texts.get(u, "").split()) == key:
+                self.head = (self._order[-1], self._parents.get(u) or "")
+                return self._user_texts[u]
+            u = self._parents.get(u)
+        return None
+
     def active(self, messages):
-        """Only the messages on the current branch: ancestors of the newest entry (plus sidechains
-        and anything not in the tree)."""
+        """Only the messages on the current branch: ancestors of the newest entry, or of a rewind's cut
+        (plus sidechains and anything not in the tree). A Claude reply with parallel tool calls is one
+        entry per block, and goes on from the result written last: the calls after that result's own
+        aren't ancestors, so a reply with one entry on the branch is on it whole."""
         if not self._order:
             return messages
-        act, u = set(), self._order[-1]
+        act, u = set(), self._branch_end()
         while u and u not in act:
             act.add(u)
             u = self._parents.get(u)
+        replies = {self._reply_ids[u] for u in act if u in self._reply_ids}
         return [m for m in messages
-                if m.get("entry") not in self._parents or m["entry"] in act or m["entry"] in self._side]
+                if m.get("entry") not in self._parents or m["entry"] in act or m["entry"] in self._side
+                or self._reply_ids.get(m["entry"]) in replies]
 
     def _queue_op(self, op, content):
         # No content: a /command or an image; Claude doesn't record its text (None: filled from the screen)
         text = clean_user_text(_prompt_text(content)) if content is not None else None
+        # Claude's own notices (a finished agent, a paused watch) wait in the same queue, but the user's
+        # messages go first, and a "dequeue" doesn't name what it took: with the notices kept out, it is the
+        # oldest message (right for 3873 of 3908 recorded deliveries; with them in, 1181 were wrong).
+        if text is not None and text.startswith("<task-notification>"):
+            return
         if op == "enqueue":
             self.queued = (self.queued + [text])[-20:]
         elif op == "dequeue":
             self.queued = self.queued[1:]
+        elif op == "popAll":  # ↑ on Claude's empty input box took them all back for editing
+            self.queued = []
         elif op == "remove":
             q = list(self.queued)
             if text in q:
                 q.remove(text)
+            elif None in q:  # queued without its text
+                q.remove(None)
             elif q:
                 q.pop(0)
             self.queued = q
@@ -2774,6 +3447,10 @@ class TranscriptNormalizer:
             if m["role"] == "user" and m["kind"] == "text" and (m.get("text") or m.get("images")):
                 m["text"] = clean_user_text(m["text"])
                 self.last_user = m["text"]  # "" for an image on its own
+                if m["text"] and not m.get("sidechain"):
+                    self._user_texts[m["entry"]] = m["text"]
+                    if len(self._user_texts) > 500:
+                        del self._user_texts[next(iter(self._user_texts))]
         return msgs, tools
 
     def _note_model(self, model, effort):
@@ -2796,8 +3473,16 @@ class TranscriptNormalizer:
             content = (obj.get("message") or {}).get("content") if isinstance(obj.get("message"), dict) else None
             prompt = line_type == "user" and not obj.get("isMeta") and (
                 isinstance(content, str) or any(isinstance(b, dict) and b.get("type") == "text" for b in content or []))
+            # A compaction's boundary (no parentUuid, logicalParentUuid) branches like a prompt: rewind's
+            # "Summarize from here" summarizes from an older message, so its boundary continues from there
+            prompt = prompt or (not obj.get("parentUuid") and bool(obj.get("logicalParentUuid")))
             self.note_entry(obj["uuid"], obj.get("parentUuid") or obj.get("logicalParentUuid"),
                             bool(obj.get("isSidechain")), prompt)
+            reply = obj["message"].get("id") if line_type == "assistant" and isinstance(obj.get("message"), dict) else \
+                self._reply_ids.get(obj.get("parentUuid")) if isinstance(content, list) and any(
+                    isinstance(b, dict) and b.get("type") == "tool_result" for b in content) else None
+            if reply:
+                self._reply_ids[obj["uuid"]] = reply
 
         # Title lines: update state but don't produce messages
         if line_type == "custom-title":
@@ -2849,6 +3534,12 @@ class TranscriptNormalizer:
         # Skip isMeta user lines
         if line_type == "user" and obj.get("isMeta") is True:
             return [], []
+
+        if line_type == "user" and obj.get("promptSource") == "queued":  # delivered: it can't be waiting any more
+            text = clean_user_text(_prompt_text((obj.get("message") or {}).get("content")))
+            if text in self.queued:
+                self.queued = list(self.queued)
+                self.queued.remove(text)
 
         uuid = obj.get("uuid", "")
         timestamp = obj.get("timestamp", "")
@@ -2922,6 +3613,15 @@ class TranscriptNormalizer:
                 return [{"uuid": uuid, "t": timestamp, "role": "system", "kind": "notice", "text": "Conversation compacted",
                          "sidechain": bool(is_sidechain), "tool": None}], []
             if isinstance(content, str):
+                content = slash_command(content) or content  # a typed /command shows as typed
+                out = bash_output(content)
+                if out is not None:  # a card of its own, closed: `! cmd` is the bubble before it
+                    shown, cut = truncate(out, 8192)
+                    return [{"uuid": uuid, "t": timestamp, "role": "tool", "kind": "tool", "text": "", "sidechain": bool(is_sidechain),
+                             "tool": {"name": "Output", "summary": next((l.strip() for l in out.split("\n") if l.strip()), "(none)")[:200],
+                                      "input": "", "output": shown, "error": False, "truncated": bool(cut)}}], []
+                cmd = BASH_INPUT_RE.fullmatch(content)
+                content = f"! {cmd[1].strip()}" if cmd else content
                 if not is_system_injected(content):
                     results.append({
                         "uuid": uuid,
@@ -2940,8 +3640,9 @@ class TranscriptNormalizer:
                 for idx, block in enumerate(content):
                     if not isinstance(block, dict):
                         continue
-                    if block.get("type") == "text" and not is_system_injected(block.get("text", "")):
-                        texts.append(block.get("text", ""))
+                    bt = slash_command(block.get("text")) or block.get("text", "") if block.get("type") == "text" else ""
+                    if block.get("type") == "text" and not is_system_injected(bt):
+                        texts.append(bt)
                     elif block.get("type") == "image":
                         images.append(f"{uuid}:{idx}")
                 text = IMAGE_MARK_RE.sub("", "\n\n".join(texts)).strip() if images else "\n\n".join(texts)
@@ -3009,12 +3710,15 @@ class TranscriptNormalizer:
         if not os.path.isfile(self.path):
             return [], 0
         with open(self.path, "rb") as f:
+            self._ino = os.fstat(f.fileno()).st_ino
             end = _line_start_before(f, self._size(f))
             start = end
             chunk = 64 * 1024
             norm = type(self)(self.path)
             messages = []
-            while start > 0 and len(messages) < count:
+            leaf, cut = self.head or (None, None)
+            # back to a rewind's cut too, while it holds (its leaf still the newest entry)
+            while start > 0 and (len(messages) < count or (cut and norm._order[-1:] == [leaf] and cut not in norm._parents)):
                 start = _line_start_before(f, max(0, start - chunk))
                 # Re-normalize everything collected so far, in forward order, so tool
                 # results pair with tool calls that sit in an earlier chunk.
@@ -3027,6 +3731,9 @@ class TranscriptNormalizer:
         self._tool_messages = norm._tool_messages
         self._titles.update(norm._titles)
         self._parents, self._order, self._side = norm._parents, norm._order, norm._side
+        self._reply_ids = norm._reply_ids
+        self._user_texts = norm._user_texts
+        norm.head = self.head
         self.last_user = norm.last_user
         self.queued = norm.queued
         self.model, self.effort = norm.model, norm.effort
@@ -3046,8 +3753,11 @@ class TranscriptNormalizer:
         if not os.path.isfile(self.path):
             return [], [], offset
         with open(self.path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            if size < offset:  # rewritten shorter (agy compacts its transcript): the caller reloads
+            st = os.fstat(f.fileno())
+            size = st.st_size
+            # rewritten shorter (agy compacts its transcript), or replaced: the caller reloads
+            # shortcut: one rewritten in place no shorter isn't noticed; compare contents if an agent turns out to do that
+            if size < offset or self._ino not in (None, st.st_ino):
                 self.branched = True
             if size <= offset:
                 return [], [], offset
@@ -3073,7 +3783,9 @@ class TranscriptNormalizer:
         before_uuid with more than `limit` messages ahead of it (or reaches the file's start),
         so a page near the end doesn't parse the whole file. Restricting the branch filter to a
         window is exact: parents are always written before their children, so the current
-        branch's chain, once it leaves the window, never comes back into it.
+        branch's chain, once it leaves the window, never comes back into it. (A reply the window's
+        start cuts through may miss calls, but only ahead of the window's first message on the branch,
+        so never inside a page.)
         Not found: the last `limit` messages (this reads the whole file).
         """
         if not os.path.isfile(self.path):
@@ -3089,6 +3801,7 @@ class TranscriptNormalizer:
                 for line in _lines_between(f, start, end):
                     msgs, _ = norm._safe_normalize(line.decode(errors="replace"))
                     window.extend(msgs)
+                norm.head = self.head
                 window = norm.active(window)
                 idx = next((i for i, m in enumerate(window) if m["uuid"] == before_uuid), None)
                 if start == 0 or (idx is not None and idx > limit):
@@ -3571,9 +4284,9 @@ class CodexNormalizer(TranscriptNormalizer):
         else:
             recs = codex_to_claude(obj)
             use = recs[0]["message"]["content"][0] if len(recs) == 2 else {}
-            started = next((r for r in self._running if r[1] == use["input"].get("command")), None) \
-                if use.get("name") == "Bash" else None
-            if started:  # the running card gets this result; no second card
+            started = [r for r in self._running if r[1] == use["input"].get("command")] if use.get("name") == "Bash" else []
+            if started:  # the running card gets this result; no second card. An aborted run (its card an error) last
+                started = min(started, key=lambda r: ((self._tool_messages.get(r[2]) or {}).get("tool") or {}).get("error", False))
                 self._running.remove(started)
                 recs[1]["message"]["content"][0]["tool_use_id"] = started[2]
                 recs = recs[1:]
@@ -3663,6 +4376,27 @@ def agy_footer(plain):
     return parts[0], parts[1] if len(parts) > 1 and re.fullmatch(r"[a-z]+", parts[1]) else None
 
 
+def agy_db_max(path):
+    """The newest step index in the conversation database of an agy transcript at `path`
+    (<data>/brain/<id>/.system_generated/logs/transcript_full.jsonl → <data>/conversations/<id>.db),
+    read-only (agy has it open); -1 when it has no steps, None when it can't be read."""
+    import sqlite3
+    from urllib.parse import quote
+    conv = os.path.dirname(os.path.dirname(os.path.dirname(path)))
+    db = os.path.join(os.path.dirname(os.path.dirname(conv)), "conversations", os.path.basename(conv) + ".db")
+    if not os.path.isfile(db):
+        return None
+    try:
+        c = sqlite3.connect(f"file:{quote(db)}?mode=ro", uri=True, timeout=0.5)
+        try:
+            n = c.execute("SELECT max(idx) FROM steps").fetchone()[0]
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return None
+    return -1 if n is None else n
+
+
 def agy_media(obj):
     """A USER_INPUT step's images: its `media` entries with a string uri and an image/* mime_type."""
     media = obj.get("media") if isinstance(obj.get("media"), list) else []
@@ -3685,8 +4419,10 @@ class AgyNormalizer(TranscriptNormalizer):
 
     /rewind leaves the abandoned steps in the file and appends the new ones, from your new message
     on, reusing their indexes (… 96, 97, 36, 37). The current branch is a stack of steps: a message
-    whose index is at or below its top pops the steps it replaces (`branched`). Any other step just
-    goes on top, so one written late (a lower index) is never taken for a rewind."""
+    whose index is at or below its top, or any step whose index is on it already, pops the steps it
+    replaces (`branched`). Any other step just goes on top, so one written late (a lower index, not on
+    the stack yet) is never taken for a rewind. agy writes a rewind only with the next step, but cuts
+    its database at once: db_cut."""
 
     def __init__(self, path):
         super().__init__(path)
@@ -3699,6 +4435,29 @@ class AgyNormalizer(TranscriptNormalizer):
         self._branch = norm._branch
         self._tasks = norm._tasks
 
+    def db_cut(self, floor=None):
+        """agy's rewind (Esc Esc's chat-only picker, /rewind) cuts its conversation database's `steps`
+        table to the steps it keeps at once, but writes the transcript only with your next message. When
+        the database's newest step is older than the current branch's: end the branch there (`head`, as
+        for Claude's rewind) and return True. A cut further back than the steps read so far reads the
+        whole file to find that step. `floor`: the database's newest step when the picker opened; with
+        none, or a database not below it, nothing is cut (it lags its transcript at times, unrewound)."""
+        top = self._branch[-1][0] if self._branch else None
+        n = agy_db_max(self.path)
+        # only a database that dropped below its value when the rewind picker opened (`floor`) is a rewind
+        if n is None or top is None or floor is None or n >= top or n >= floor:
+            return False
+        steps = self._branch
+        if steps[0][0] > n:  # read_tail's window may start after the cut
+            full = type(self)(self.path)
+            with open(self.path, errors="replace") as f:
+                for line in f:
+                    full._safe_normalize(line)
+            steps = full._branch
+        cut = next((u for i, u in reversed(steps) if i <= n), "")
+        self.head = (self._order[-1], cut)
+        return True
+
     def normalize_line(self, raw_line):
         line = raw_line.strip()
         if not line:
@@ -3709,8 +4468,11 @@ class AgyNormalizer(TranscriptNormalizer):
             return [], []
         if not isinstance(obj, dict) or not isinstance(obj.get("step_index"), int):
             return [], []
-        uid, popped = agy_uid(obj), False
-        while obj.get("type") == "USER_INPUT" and self._branch and self._branch[-1][0] >= obj["step_index"]:
+        uid, popped, idx = agy_uid(obj), False, obj["step_index"]
+        # A step whose index is already on the branch reuses it: a rewind. Seen on agy 1.6.1: a background
+        # task's report (SYSTEM_MESSAGE) came first after a rewind, under the abandoned turn's index.
+        reused = bool(self._branch) and idx <= self._branch[-1][0] and any(i == idx for i, _ in self._branch)
+        while (obj.get("type") == "USER_INPUT" or reused) and self._branch and self._branch[-1][0] >= idx:
             self._branch.pop()
             popped = True
         # set here, not by note_entry: a rewind further back than read_tail's window has no parent in it
@@ -3894,6 +4656,36 @@ def normalizer_for(path):
     return cls(path)
 
 
+def _rewind_heads():
+    try:
+        with open(REWIND_FILE) as f:
+            heads = json.load(f)
+        return heads if isinstance(heads, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def rewind_head(path):
+    """A Claude transcript's rewind seen on screen (TranscriptNormalizer.head), kept in REWIND_FILE: the
+    helper restarts with every connection, and Claude writes nothing until the next prompt."""
+    h = _rewind_heads().get(path)
+    return tuple(h) if isinstance(h, list) and len(h) == 2 else None
+
+
+def save_rewind_head(path, head):
+    heads = _rewind_heads()
+    heads.pop(path, None)
+    heads[path] = list(head)
+    tmp = f"{REWIND_FILE}.{os.getpid()}"
+    try:
+        os.makedirs(os.path.dirname(REWIND_FILE), exist_ok=True)
+        with open(tmp, "w") as f:
+            json.dump(dict(list(heads.items())[-50:]), f)
+        os.replace(tmp, REWIND_FILE)
+    except OSError as e:  # only a new helper loses it: the open chat is cut either way
+        log(f"rewind file: {e}")
+
+
 def _lines_between(f, start, end):
     """The lines of an open binary file from offset `start` (a line start) up to `end` (a line start),
     one at a time, without their newlines: a window of several MB isn't held as one bytes object."""
@@ -3936,11 +4728,14 @@ def search_transcript(path, query, keep=3):
     Returns (match count, the last `keep` matches as {role, text} snippets). Raw lines are
     byte-filtered before JSON parsing, so a non-matching 15 MB transcript costs one pass. One with
     matches is read once more, every line normalized, for its branches (TranscriptNormalizer.active).
+    The filter uses each word's ASCII letters, digits, "_", "." and "-" only: JSON may escape the rest
+    (\\", \\\\, \\u0026), other letters don't fold as bytes, and "! cmd" is the chat's own. A query with none of
+    them parses every line.
     """
     terms = [t for t in query.lower().split() if t]
     if not terms:
         return 0, []
-    terms_b = [t.encode() for t in terms]
+    terms_b = [run.encode() for t in terms for run in re.findall(r"[a-z0-9_.-]+", t)]
     norm = normalizer_for(path)
     chain = norm._chain() if isinstance(norm, CodexNormalizer) else [(path, None)]
     hits = []
@@ -3956,6 +4751,7 @@ def search_transcript(path, query, keep=3):
                         hits.append({"entry": m.get("entry"), "role": m["role"], "text": _snippet(text, terms[0])})
     if hits and not isinstance(norm, CodexNormalizer):  # a Codex rewind starts a new file: its chain is the branch
         tree = type(norm)(path)
+        tree.head = rewind_head(path)  # one seen on screen cuts the chat too
         with open(path, "rb") as f:
             for raw in f:
                 tree._safe_normalize(raw.decode(errors="replace"))
@@ -4094,20 +4890,23 @@ class TranscriptActivity:
 
     def latest(self, path):
         """Return (time, changed). The first call for a path reads the newest message's timestamp;
-        later calls read only appended lines, and any new message or tool result counts as now."""
+        later calls read only appended lines, and any new message or tool result counts as now.
+        A file rewritten shorter, or first seen before its first line was complete (its format is
+        unknown until then), is read afresh: changed if its newest message is newer."""
         st = self._files.get(path)
-        if st is None:
-            norm = normalizer_for(path)
-            try:
-                msgs, offset = norm.read_tail(count=1)
-            except OSError:
-                return 0, False
-            t = max((_iso_to_epoch(m.get("t") or "") for m in msgs), default=0)
-            self._files[path] = [norm, offset, t]
-            return t, False
-        norm, offset, t = st
+        norm, offset, t = st or (None, 0, 0)
         try:
-            if os.path.getsize(path) <= offset:
+            size = os.path.getsize(path)
+            if norm is None or size < offset:
+                norm = normalizer_for(path)
+                if path not in _normalizer_kind:
+                    self._files[path] = [None, 0, t]
+                    return t, False
+                msgs, offset = norm.read_tail(count=1)
+                new = max((_iso_to_epoch(m.get("t") or "") for m in msgs), default=0)
+                self._files[path] = [norm, offset, new]
+                return new, st is not None and new > t
+            if size == offset:
                 return t, False
             msgs, tools, st[1] = norm.read_forward_from(offset)
         except OSError:
@@ -4132,6 +4931,8 @@ class Server:
     """The serve protocol loop."""
 
     def __init__(self, stdin=None, stdout=None):
+        self._installed = installed_file()
+        self._last_use = time.monotonic()  # the last request that wasn't a ping
         self._stdin = stdin or sys.stdin
         self._stdout = stdout or sys.stdout
         self._lock = threading.Lock()        # serializes stdout writes
@@ -4144,12 +4945,20 @@ class Server:
         self._running = True
         self._mode = "foreground"
         self._open_pane = None
+        self._open_cmd = None  # the open pane's foreground command at its last screen poll
+        self._panes_due = False  # list the panes at the next poll: the open pane's agent just left the foreground
         self._panes_cache = []  # Last known pane list (for change detection)
         self._panes_known = True  # False until a listing succeeds, when the first one failed
         self._panes_failing = False  # the last listing failed (reported once per run of failures)
         self._zoomed_win = None  # window this helper zoomed for the open pane
         self._queued_sent = None  # last `queued` list sent for the open pane
         self._claude_screen_queue = []  # Claude's queued messages as its screen shows them (claude_pending)
+        self._rewind_armed = False  # the open Claude pane showed its rewind dialog since its input box last did
+        self._rewind_check_until = 0  # monotonic: until then, look for the cut of an agy or Codex rewind just closed
+        # agy's database newest step when its rewind picker opened: a cut must go below it. agy's database can
+        # lag its transcript by a whole exchange with no rewind (seen 2026-12-20: 709 vs 714), so a lower
+        # number alone proves nothing.
+        self._agy_db_floor = None
         self._session_sent = None  # last (model, effort) sent for the open pane
         self._agy_footer = None  # the open agy pane's (model, effort) from its screen (agy_footer)
         self._pane_transcript = {}  # pane id -> transcript path its activity was last read from
@@ -4197,7 +5006,7 @@ class Server:
         """Write a JSON line to stdout."""
         with self._lock:
             try:
-                line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                line = whole_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
                 self._stdout.write(line + "\n")
                 self._stdout.flush()
             except (BrokenPipeError, OSError):
@@ -4249,11 +5058,10 @@ class Server:
         if IDLE_TIMEOUT > 0:
             threading.Thread(target=self._idle_watchdog, daemon=True).start()
 
-        # Read stdin for requests
+        # Read stdin for requests, to its end even when stdout is already closed (a dropped link closes
+        # both, in any order): a message still in the pipe has to reach its pane
         try:
             for raw_line in self._stdin:
-                if not self._running:
-                    break
                 raw_line = raw_line.strip()
                 if not raw_line:
                     continue
@@ -4263,6 +5071,7 @@ class Server:
             pass
 
         self._running = False
+        self._drain_inputs(DRAIN_TIMEOUT)
         self._zoom_restore()
         self._save_activity(force=True)
         log("stdin closed, exiting")
@@ -4273,8 +5082,16 @@ class Server:
             time.sleep(min(5, IDLE_TIMEOUT))
             if time.monotonic() - self._last_request > IDLE_TIMEOUT:
                 log(f"no request for {IDLE_TIMEOUT:.0f}s, exiting")
-                self._zoom_restore()
-                os._exit(0)
+                self._leave()
+            if time.monotonic() - self._last_use > UPDATE_QUIET and installed_file() not in (self._installed, None):
+                log("a new helper is installed, exiting")  # the app reconnects, and so starts it
+                self._leave()
+
+    def _leave(self):
+        """Exit now, from any thread (idle timeout, a signal), once the queued input has gone out."""
+        self._drain_inputs(DRAIN_TIMEOUT)
+        self._zoom_restore()
+        os._exit(0)
 
     def _init_activity(self):
         """Seed activity at startup.
@@ -4410,6 +5227,8 @@ class Server:
         if not op:
             self.reply_error(req_id, "missing 'op'")
             return
+        if op != "ping":
+            self._last_use = time.monotonic()
 
         handler = self._ops().get(op)
 
@@ -4417,10 +5236,40 @@ class Server:
             self.reply_error(req_id, f"unknown op: {op}")
             return
 
+        # Everything that types into a pane goes in the order it came, off this loop: a `replace` send
+        # can poll its pane for ~2 s.
+        if op in ("send", "keys", "type", "wheel", "pick"):
+            self._input_queue().put((handler, req_id, req))
+            return
         try:
             handler(req_id, req)
         except Exception as e:
             self.reply_error(req_id, str(e))
+
+    def _input_queue(self):
+        """The queue of requests that type into a pane, run one at a time, in order, by one worker thread."""
+        if getattr(self, "_inputs", None) is None:
+            import queue
+            self._inputs = queue.Queue()
+
+            def work():
+                while True:
+                    handler, req_id, req = self._inputs.get()
+                    try:
+                        handler(req_id, req)
+                    except Exception as e:
+                        self.reply_error(req_id, str(e))
+                    finally:
+                        self._inputs.task_done()
+            threading.Thread(target=work, daemon=True).start()
+        return self._inputs
+
+    def _drain_inputs(self, timeout=None):
+        """Wait until every queued input request has run, at most `timeout` s."""
+        q = getattr(self, "_inputs", None)
+        if q is not None:
+            with q.all_tasks_done:  # Queue.join() with a time limit
+                q.all_tasks_done.wait_for(lambda: not q.unfinished_tasks, timeout)
 
     def _ops(self):
         """The dispatch table: op name -> handler. `hello` lists its keys as `ops`."""
@@ -4432,6 +5281,7 @@ class Server:
             "snapshot": self._op_snapshot,
             "history": self._op_history,
             "send": self._op_send,
+            "pick": self._op_pick,
             "keys": self._op_keys,
             "type": self._op_type,
             "new-window": self._op_new_window,
@@ -4461,7 +5311,7 @@ class Server:
         if self._session:
             fields["session"] = self._session
             try:
-                fields["paneIds"] = tmux_run("list-panes", "-a", "-F", "#{pane_id}").split()
+                fields["paneIds"] = list(dict.fromkeys(tmux_run("list-panes", "-a", "-F", "#{pane_id}").split()))
             except RuntimeError:
                 pass
         self.emit_event("panes", **fields)
@@ -4501,10 +5351,10 @@ class Server:
         if not isinstance(name, str) or not name.strip() or any(c in name for c in ".:\0\n") :
             self.reply_error(req_id, "session name must be non-empty, without . or :")
             return
-        args = ["new-session", "-d", "-s", name.strip(), "-P", "-F", "#{pane_id}"]
+        args = ["new-session", "-d", "-s", tmux_name(name.strip()), "-P", "-F", "#{pane_id}"]
         cwd = req.get("cwd")
         if isinstance(cwd, str) and cwd.strip():
-            args += ["-c", os.path.expanduser(cwd.strip())]
+            args += ["-c", tmux_name(os.path.expanduser(cwd.strip()))]
         try:
             pane = tmux_run(*args).strip()
         except RuntimeError as e:
@@ -4549,9 +5399,12 @@ class Server:
         self._open_pane = pane_id
         self._pi_acc, self._pi_acc_key, self._pi_start = [], None, 0
         self._claude_screen_queue = []
+        self._rewind_armed = False
+        self._rewind_check_until = 0
         self._agy_footer = None
         self._session_sent = None  # the app forgets the model on open (and on /clear, which reopens)
         self._screen_hash = None
+        self._open_cmd = None
         self._screen_interval = 0.1
         self._screen_failing = False
 
@@ -4590,8 +5443,12 @@ class Server:
         if not tpath or tpath == self._transcript_path:
             return
         self._transcript_path = tpath
+        self._rewind_check_until = 0  # a Codex rewind's new segment: found
         self._transcript_norm = normalizer_for(tpath)
+        if type(self._transcript_norm) is TranscriptNormalizer or isinstance(self._transcript_norm, AgyNormalizer):
+            self._transcript_norm.head = rewind_head(tpath)  # a rewind seen earlier (rewind.json)
         messages, self._transcript_offset = self._transcript_norm.read_tail(50)
+        self._agy_db_floor = None  # no cut from the database on open: it can lag with no rewind (see __init__)
         self._chat_empty = not messages
         for e in self._transcript_norm.line_errors:
             self._report_distinct("_poll_transcript", e)
@@ -4624,10 +5481,10 @@ class Server:
             if isinstance(self._transcript_norm, (PiNormalizer, CodexNormalizer, AgyNormalizer)):
                 return
             q = list(getattr(self._transcript_norm, "queued", []) or [])
-            if None in q:  # a /command or an image: its text from the screen when the screen lists as many
-                shown = self._claude_screen_queue
-                q = [t if t is not None else shown[i] if len(shown) == len(q) else "(queued message)"
-                     for i, t in enumerate(q)]
+            if None in q:  # a /command or an image: its text from the screen, matched from the newest up
+                shown = self._claude_screen_queue[-len(q):]
+                shown = [None] * (len(q) - len(shown)) + shown  # the older ones have scrolled off
+                q = [t if t is not None else s or "(queued message)" for t, s in zip(q, shown)]
         if q != self._queued_sent:
             self._queued_sent = q
             self.emit_event("queued", pane=self._open_pane, messages=q)
@@ -4649,6 +5506,7 @@ class Server:
             return
         scrollback = req.get("scrollback", 0)
         snap = snapshot_pane(pane_id, scrollback)
+        snap["prompt"] = parse_prompt(ANSI_RE.sub("", snap["text"]), self._pane_harness(pane_id))
         self.reply(req_id, **snap)
 
     def _op_history(self, req_id, req):
@@ -4670,6 +5528,8 @@ class Server:
                     self.reply(req_id, messages=[], more=False)
                     return
                 norm = normalizer_for(tpath)
+                if type(norm) in (TranscriptNormalizer, AgyNormalizer):  # a rewind's cut (rewind.json)
+                    norm.head = rewind_head(tpath)
                 if before:
                     msgs, more = norm.read_before(before, limit)
                 else:
@@ -4688,6 +5548,17 @@ class Server:
             return
         text = req.get("text", "")
         enter = req.get("enter", True)
+        if req.get("prompt") is not None:
+            menu = self._menu(pane_id)
+            if menu and menu["id"] != req["prompt"]:
+                self.reply_error(req_id, "menu changed: another menu is on screen, so nothing was sent")
+                return
+        if req.get("replace"):
+            err = self._clear_input(pane_id)
+            if err:
+                self.emit_event("error", error=err, where="send")  # the app ignores replies to input
+                self.reply_error(req_id, err)
+                return
 
         # Use load-buffer + paste-buffer for multi-line safe paste
         if text:
@@ -4715,6 +5586,91 @@ class Server:
 
         self.reply(req_id)
 
+    def _clear_input(self, pane_id):
+        """`send` with `replace`: empty the agent's input line first, or a paste is glued onto what it
+        holds (Claude's and Codex's rewind put your old message back there). Down to its last row, End,
+        then Ctrl+U for each row and each line break: on Claude Code 2.1.353 Ctrl+U clears a row back to
+        its start, and at a row's start joins it to the row above (Ctrl+C would stop a turn in progress,
+        Esc Esc on an empty line opens the rewind list). Returns None once the line reads empty, else why
+        nothing may be pasted: it still holds text, or no input box we know shows."""
+        harness = self._pane_harness(pane_id)
+        unknown = "can't find the agent's input line on screen to empty it, so nothing was sent"
+        for _ in range(2):
+            snap = snapshot_pane(pane_id)
+            held = parse_input(snap["text"], harness)
+            if held is None:
+                return unknown
+            if not held:
+                return None
+            lines = [ANSI_RE.sub("", r).replace(" ", " ").rstrip() for r in snap["text"].split("\n")]
+            first, last = _composer(lines, harness)
+            y = snap["cursor"]["y"]
+            down = last - y if first <= y <= last else 0
+            tmux_run("send-keys", "-t", pane_id, "--", *(["Down"] * down + ["C-e"] + ["C-u"] * (2 * (last - first) + 3)))
+            for _ in range(10):
+                time.sleep(0.1)
+                if parse_input(snapshot_pane(pane_id)["text"], harness) == "":
+                    return None
+        return f"{harness.capitalize()}'s input line still holds text, so nothing was sent"
+
+    def _menu(self, pane_id):
+        """The menu on the pane's screen right now, or None."""
+        return parse_prompt(ANSI_RE.sub("", snapshot_pane(pane_id)["text"]), self._pane_harness(pane_id))
+
+    def _op_pick(self, req_id, req):
+        """One tap on a menu card: `option` or `apply` (an index) or `effort` ("Left" / "Right") of the menu
+        whose id is `prompt`, and only while that menu is on screen. Where Enter confirms, it is sent only
+        once the screen shows the highlight on the picked option: a miscounted arrow must not approve another."""
+        pane_id = req.get("pane")
+        if not pane_id:
+            self.reply_error(req_id, "missing 'pane'")
+            return
+        menu = self._menu(pane_id)
+        if menu is None or menu["id"] != req.get("prompt"):
+            self.reply_error(req_id, "menu changed: the menu you answered is no longer on screen, so nothing was sent")
+            return
+        if req.get("effort") is not None:
+            if req["effort"] not in ("Left", "Right") or "effort" not in menu:
+                self.reply_error(req_id, "'effort' must be \"Left\" or \"Right\", on a menu with an effort level")
+                return
+            keys = [req["effort"]]
+        else:
+            field, items = ("option", menu["options"]) if req.get("option") is not None else ("apply", menu.get("apply", []))
+            i = req.get(field)
+            if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < len(items):
+                self.reply_error(req_id, f"'{field}' must be the index of one of the menu's items")
+                return
+            keys = items[i].get("keys", [items[i]["key"]])
+        confirm = len(keys) > 1 and keys[-1] == "Enter"
+        if keys:
+            tmux_run("send-keys", "-t", pane_id, "--", *(keys[:-1] if confirm else keys))
+            self._typed(pane_id)
+        if confirm:
+            if not self._highlighted(pane_id, menu, i):
+                self.reply_error(req_id, f"the highlight didn't reach \"{items[i]['label']}\", so Enter was not sent")
+                return
+            tmux_run("send-keys", "-t", pane_id, "--", "Enter")
+            self._typed(pane_id)
+        self.reply(req_id)
+
+    def _highlighted(self, pane_id, menu, i):
+        """Wait up to about a second for the highlight to rest on option `i` of `menu`: seen there twice in a
+        row, as it passes over other rows on its way. A list that scrolled is matched by the label alone, if
+        no other row has the same one."""
+        before, seen = [o["label"] for o in menu["options"]], 0
+        for _ in range(20):
+            time.sleep(0.05)
+            now = self._menu(pane_id)
+            options = now["options"] if now and now["question"] == menu["question"] else []
+            labels = [o["label"] for o in options]
+            k = next((k for k, o in enumerate(options) if o["selected"]), None)
+            there = k is not None and labels[k] == before[i] and (
+                k == i if labels == before else labels.count(before[i]) == before.count(before[i]) == 1)
+            seen = seen + 1 if there else 0
+            if seen == 2:
+                return True
+        return False
+
     def _op_keys(self, req_id, req):
         pane_id = req.get("pane")
         if not pane_id:
@@ -4725,9 +5681,11 @@ class Server:
             self.reply_error(req_id, "'keys' must be a list")
             return
 
-        for key in keys:
+        for i, key in enumerate(keys):
+            if i and key == keys[i - 1] == "Escape":
+                time.sleep(ESC_GAP)  # back to back, agy 1.6.1 reads Esc Esc as one Alt+Esc: its rewind picker never opened
             # "--": a key such as "-" or "-l" is a key, never a send-keys option.
-            tmux_run("send-keys", "-t", pane_id, "--", str(key))
+            tmux_run("send-keys", "-t", pane_id, "--", tmux_arg(str(key)))
 
         self._typed(pane_id)
         self.reply(req_id)
@@ -4918,7 +5876,7 @@ class Server:
             self.reply_error(req_id, "'text' must be a string")
             return
         if text:
-            tmux_run("send-keys", "-t", pane_id, "-l", "--", text)
+            tmux_run("send-keys", "-t", pane_id, "-l", "--", tmux_arg(text))
         self._typed(pane_id)
         self.reply(req_id)
 
@@ -4939,10 +5897,10 @@ class Server:
             if not os.path.isdir(cwd):  # tmux would quietly open the window in ~
                 self.reply_error(req_id, f"no such folder: {cwd}")
                 return
-            args += ["-c", cwd]
+            args += ["-c", tmux_name(cwd)]
         name = req.get("name")
         if name:
-            args += ["-n", name]
+            args += ["-n", tmux_name(name)]
         result = tmux_run(*args).strip()
         self.reply(req_id, **_type_command_reply(result, req.get("cmd")))
 
@@ -4964,29 +5922,52 @@ class Server:
             # The target's own directory, as a literal path. Don't pass "#{pane_current_path}" to -c:
             # run outside any client, tmux fills that format from the session's current window, so a
             # pane in another window got the directory of whatever window the user's client showed.
-            cwd = tmux_run("display-message", "-p", "-t", pane_id, "#{pane_current_path}").strip()
+            cwd = tmux_run("display-message", "-p", "-t", pane_id, "#{pane_current_path}").rstrip("\n")
         if cwd:
-            args += ["-c", cwd]
+            args += ["-c", tmux_name(cwd)]
         new = tmux_run(*args).strip()
         self.reply(req_id, **_type_command_reply(new, req.get("cmd")))
 
     def _op_list_dirs(self, req_id, req):
-        """Subdirectories of a path, for the app's folder picker."""
-        path = os.path.expanduser(req.get("path") or "~")
-        hidden = bool(req.get("hidden", False))
-        path = os.path.abspath(path)
-        if not os.path.isdir(path):
-            self.reply_error(req_id, f"not a directory: {path}")
+        """Subdirectories of a path, for the app's folder picker. On its own thread, one of `file`'s 4:
+        a hung network mount must not stall the request loop. Always replies."""
+        with self._file_lock:
+            busy = self._file_reads >= 4
+            self._file_reads += not busy
+        if busy:
+            self.reply_error(req_id, "busy: 4 file reads are still waiting (a hung network mount?)")
             return
-        try:
-            names = os.listdir(path)
-        except OSError as e:
-            self.reply_error(req_id, f"can't read {path}: {e.strerror}")
-            return
-        dirs = sorted((n for n in names if (hidden or not n.startswith("."))
-                       and os.path.isdir(os.path.join(path, n))), key=str.casefold)
-        self.reply(req_id, path=path, parent=os.path.dirname(path) or path,
-                   dirs=dirs[:LIST_DIRS_MAX], truncated=len(dirs) > LIST_DIRS_MAX)
+
+        def shown(entry):
+            if entry.name.startswith(".") and not req.get("hidden"):
+                return False
+            try:
+                entry.name.encode()  # a name that isn't UTF-8 can't be sent, or asked for
+                return entry.is_dir()
+            except (OSError, UnicodeEncodeError):
+                return False
+
+        def work():
+            try:
+                path = os.path.abspath(os.path.expanduser(req.get("path") or "~"))
+                if not os.path.isdir(path):
+                    self.reply_error(req_id, f"not a directory: {path}")
+                    return
+                try:
+                    with os.scandir(path) as entries:
+                        dirs = sorted((e.name for e in entries if shown(e)), key=str.casefold)
+                except OSError as e:
+                    self.reply_error(req_id, f"can't read {path}: {e.strerror}")
+                    return
+                self.reply(req_id, path=path, parent=os.path.dirname(path) or path,
+                           dirs=dirs[:LIST_DIRS_MAX], truncated=len(dirs) > LIST_DIRS_MAX)
+            except Exception as e:
+                self.reply_error(req_id, f"{type(e).__name__}: {e}")
+            finally:
+                with self._file_lock:
+                    self._file_reads -= 1
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _op_make_dir(self, req_id, req):
         """Create one folder `name` inside `path` (`~` expanded), for the app's folder picker. `name` is
@@ -5016,7 +5997,7 @@ class Server:
             self.reply_error(req_id, "missing 'pane'")
             return
         name = req.get("name", "")
-        tmux_run("rename-window", "-t", pane_id, name)
+        tmux_run("rename-window", "-t", pane_id, "--", tmux_name(name))
         self.reply(req_id)
 
     def _op_kill_pane(self, req_id, req):
@@ -5096,9 +6077,10 @@ class Server:
                     if self._open_pane and self._mode == "foreground":
                         self._guarded(self._poll_screen)
 
-                # Pane list refresh (every 5s)
-                if now - last_panes >= 5:
-                    last_panes = now
+                # Pane list refresh (every 5s; every 1 s for a moment after a Codex rewind, whose new
+                # segment file the pane scan finds)
+                if self._panes_due or now - last_panes >= (1 if now < self._rewind_check_until else 5):
+                    last_panes, self._panes_due = now, False
                     self._guarded(self._refresh_panes)
 
                 # Unread sweep (every 3s, foreground only)
@@ -5166,6 +6148,11 @@ class Server:
                     self._send_error("_poll_screen", e)
             return
         self._screen_failing = False
+        # The agent left the foreground (^C, /exit): list the panes now, not at the next 5 s refresh, so
+        # the app leaves the chat view.
+        was, self._open_cmd = self._open_cmd, snap.get("cmd")
+        if was and was != self._open_cmd and self._pane_harness(pane_id):
+            self._panes_due = True
 
         h = self._screen_key(pane_id, snap)
         if h != self._screen_hash or (not snap["alt"] and snap["historySize"] != self._hist):
@@ -5189,14 +6176,19 @@ class Server:
 
     def _screen_key(self, pane_id, snap):
         """What a screen event is made of besides the scrollback: the text, the pane's agent, its
-        session file's kind and whether that has messages yet, and the AskUserQuestion call a Claude
+        session file's kind and whether that has messages yet, whether Codex's turn is open (its live
+        block), and the AskUserQuestion call a Claude
         menu is filled from. A fresh agent's static screen gets its intro card once the 5 s pane
         refresh has recognised the agent, and loses it once the first message shows up; a static
         question menu drawn before its call reached the transcript goes out again once it has."""
         ask = self._ask_input(self._transcript_path) if snap.get("prompt") and self._transcript_path \
             and type(self._transcript_norm) is TranscriptNormalizer else None
+        # Codex's live block shows only while its turn is open, and Codex often finishes drawing before it
+        # writes task_complete: the turn ending must count as a change, or the block stays up (2026-12-20)
+        turn = codex_turn_open(self._transcript_path) \
+            if type(self._transcript_norm) is CodexNormalizer and self._transcript_path else None
         return (hashlib.md5(snap["text"].encode()).hexdigest(), self._pane_harness(pane_id),
-                type(self._transcript_norm).__name__, self._chat_empty, json.dumps(ask, sort_keys=True))
+                type(self._transcript_norm).__name__, self._chat_empty, json.dumps(ask, sort_keys=True), turn)
 
     def _history_need(self, snap):
         """(lines of scrollback to send, reset?) for a snapshot, given what the app already has."""
@@ -5292,16 +6284,47 @@ class Server:
         # an agent with no session file yet, or one with no messages yet (Claude's new file after /clear): its screen's intro
         intro = parse_intro(snap["text"], harness) if harness and (self._transcript_norm is None or self._chat_empty) else None
         prompt, status = snap["prompt"], snap["status"]
-        if harness == "agy":  # snapshot_pane parses without a harness; agy's menus and busy row need it
+        if harness != "claude":  # snapshot_pane reads the screen as Claude's
             plain_text = ANSI_RE.sub("", snap["text"])
-            prompt, status = parse_prompt(plain_text, "agy"), parse_status(plain_text, "agy")
+            prompt = parse_prompt(plain_text, harness)
+            if harness == "agy":
+                status = parse_status(plain_text, "agy")
         if prompt and type(self._transcript_norm) is TranscriptNormalizer and self._transcript_path:
             try:
                 prompt = enrich_prompt(prompt, self._ask_input(self._transcript_path))
             except Exception as e:  # enrichment is a nicety: never let it stop screen events
                 self._poll_error("enrich_prompt", e)
+        inp = parse_input(snap["text"], harness) if not prompt else None
+        rewound = None
+        if type(self._transcript_norm) is TranscriptNormalizer:
+            # Claude's rewind writes nothing: its dialog ("Rewind") closes on the input box holding the
+            # message rewound to ("Restore conversation", "Summarize from here"). Cut the chat there.
+            # armed by the confirm step (its Restore… / Summarize… options), not the list: Esc out of the list
+            # brings back whatever the input held, maybe a draft equal to an earlier message
+            if prompt and prompt.get("question") == "Rewind" and any(
+                    str(o.get("label", "")).startswith(("Restore", "Summarize")) for o in prompt.get("options") or []):
+                self._rewind_armed = True
+            elif inp is not None:
+                armed, self._rewind_armed = self._rewind_armed, False
+                rewound = self._transcript_norm.rewind_to(inp) if armed else None
+                inp = rewound or inp  # that message's own text (not as Claude wrapped it)
+        elif self._transcript_norm is not None and harness in ("agy", "codex"):
+            # agy's rewind picker and Codex's rewind mode: once closed, the chat drops the abandoned branch
+            # (agy: its database cut, _agy_recut; Codex: its new segment file, at a pane refresh) soon
+            picking = bool(prompt) and (prompt.get("question", "").startswith("Rewind Conversation")
+                                        if harness == "agy" else prompt.get("question") == "Rewind to a message")
+            if picking:
+                if harness == "agy" and not self._rewind_armed:
+                    self._agy_db_floor = agy_db_max(self._transcript_path) if self._transcript_path else None
+                self._rewind_armed = True
+            elif self._rewind_armed and not prompt:
+                self._rewind_armed = False
+                self._rewind_check_until = time.monotonic() + REWIND_CHECK_S
+        if harness == "codex" and prompt and prompt.get("question") == "Rewind to a message":
+            pick = codex_backtrack_pick(snap["text"])  # it's in reverse video
+            prompt = {**prompt, "detail": (f"Highlighted: {pick}\n" if pick else "") + prompt["detail"]}
         fields = dict(text=snap["text"], width=snap["width"], height=snap["height"], cursor=snap["cursor"],
-                      intro=intro, prompt=prompt, status=status, alt=snap["alt"], mouse=snap["mouse"])
+                      intro=intro, prompt=prompt, status=status, input=inp, alt=snap["alt"], mouse=snap["mouse"])
         screen_harness = {PiNormalizer: "pi", CodexNormalizer: "codex", AgyNormalizer: "agy"}.get(type(self._transcript_norm))
         screen_queue = screen_harness is not None
         if screen_queue:
@@ -5326,11 +6349,25 @@ class Server:
             self._claude_screen_queue = claude_pending(
                 [ANSI_RE.sub("", l).replace("\u00a0", " ").rstrip() for l in snap["text"].split("\n")])
             self._emit_queued()
+        if rewound is not None:
+            n = self._transcript_norm
+            save_rewind_head(self._transcript_path, n.head)
+            messages, self._transcript_offset = n.read_tail(50)
+            self._chat_empty = not messages
+            self.emit_event("messages", pane=pane_id, initial=True, messages=messages, more=n.tail_more)
         return snap
 
     def _poll_transcript(self):
         """Check for new transcript lines and emit messages events."""
         if not self._transcript_path or not self._transcript_norm:
+            return
+
+        if self._transcript_path not in _normalizer_kind:
+            # Attached before its first line was complete, so its format was unknown: attach again once it is
+            normalizer_for(self._transcript_path)
+            if self._transcript_path in _normalizer_kind:
+                self._transcript_path = None
+                self._attach_transcript()
             return
 
         # A read that fails (the file went away, a permission change) is retried next poll and
@@ -5352,6 +6389,7 @@ class Server:
             self._chat_empty = not messages
             self.emit_event("messages", pane=self._open_pane, initial=True, messages=messages,
                             more=self._transcript_norm.tail_more)
+            self._agy_recut(True)
             self._emit_queued()
             self._emit_session()
             return
@@ -5365,15 +6403,34 @@ class Server:
                 self.emit_event("messages", pane=self._open_pane, initial=False,
                                 messages=all_msgs)
 
-        self._transcript_offset = new_offset
+        grew, self._transcript_offset = new_offset != self._transcript_offset, new_offset
+        self._agy_recut(grew)
         self._emit_queued()
         self._emit_session()
+
+    def _agy_recut(self, grew):
+        """agy's rewind is in its database at once, in its transcript only with your next message: for
+        REWIND_CHECK_S after its picker closed, and whenever the transcript of a conversation rewound
+        before grows (a step of the abandoned turn written late), end the chat where the database does
+        (AgyNormalizer.db_cut, kept in rewind.json) and send it again."""
+        n = self._transcript_norm
+        if not isinstance(n, AgyNormalizer) or not (
+                time.monotonic() < self._rewind_check_until or (grew and rewind_head(self._transcript_path))):
+            return
+        if not n.db_cut(self._agy_db_floor):
+            return
+        self._rewind_check_until = 0
+        save_rewind_head(self._transcript_path, n.head)
+        messages, self._transcript_offset = n.read_tail(50)
+        self._chat_empty = not messages
+        self.emit_event("messages", pane=self._open_pane, initial=True, messages=messages, more=n.tail_more)
 
     def _refresh_panes(self):
         """Refresh the pane list and emit a panes event if anything changed."""
         self._server_changed()
+        session = self._session
         try:
-            new_panes = list_panes(self._session)
+            new_panes = list_panes(session)
         except PaneListError as e:
             # Skip this cycle and keep the last list: report once per run of failures.
             if not self._panes_failing:
@@ -5381,6 +6438,12 @@ class Server:
                 self._send_error("_refresh_panes", e)
             return
         self._panes_failing = False
+        with self._open_lock:  # op `session` switches under it, and sends the new session's list itself
+            if session == self._session:
+                self._take_panes(new_panes)
+
+    def _take_panes(self, new_panes):
+        """Adopt a fresh listing (of the session chosen now). Call with _open_lock held."""
         self._merge_activity(new_panes)
 
         # Compare (excluding activity which changes often)
@@ -5400,9 +6463,8 @@ class Server:
         else:
             self._panes_cache = new_panes
         self._states_fresh = True  # list_panes just read every agent pane's state: _check_states reuses it
-        with self._open_lock:
-            if self._open_pane and self._mode == "foreground":
-                self._attach_transcript()
+        if self._open_pane and self._mode == "foreground":
+            self._attach_transcript()
 
     def _do_sweep(self):
         """Run the unread sweep across all panes and decide which changes move a pane up.
@@ -5500,7 +6562,7 @@ class Server:
                     prompt = None
                     if new_state == "waiting":  # carry the menu so a notification can show it
                         try:
-                            prompt = parse_prompt(tmux_run("capture-pane", "-p", "-t", pane_id),
+                            prompt = parse_prompt(tmux_run("capture-pane", "-p", "-J", "-t", pane_id),  # -J: the id of screen events
                                                   claude.get("harness", "claude"))
                         except RuntimeError:
                             pass
@@ -5520,13 +6582,23 @@ def log(msg):
 # CLI commands
 # ---------------------------------------------------------------------------
 
+def installed_file():
+    """What tells an installed helper from the one that replaces it. A symlink itself, not its target: edits in
+    a checkout don't count, making the link again (`ln -sfn`) does."""
+    try:
+        st = os.lstat(sys.argv[0])
+        return st.st_ino, st.st_mtime_ns
+    except OSError:
+        return None
+
+
 def cmd_serve(args):
     """Run the protocol server."""
     server = Server()
 
-    def on_signal(signum, frame):  # SIGTERM/SIGHUP: put the window back before going
-        server._zoom_restore()
-        os._exit(0)
+    def on_signal(signum, frame):  # SIGTERM/SIGHUP: finish the queued input and put the window back first
+        # On its own thread: the interrupted main thread may be holding the queue's lock.
+        threading.Thread(target=server._leave, daemon=True).start()
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)
     unzoom_orphans()

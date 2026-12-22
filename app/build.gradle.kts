@@ -12,11 +12,12 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "dev.tmuxdroid"
+        // -PtdroidAppId=… builds under another id (to update an install made under an older id)
+        applicationId = (project.findProperty("tdroidAppId") as String?) ?: "dev.tmuxdroid"
         minSdk = 31
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3.0-beta.1"
+        versionCode = 4
+        versionName = "0.4.0-beta.1"
     }
 
     // The release key stays out of the repo: a properties file (storeFile, storePassword, keyAlias,
@@ -26,10 +27,11 @@ android {
         ?: "${System.getProperty("user.home")}/.config/tmux-droid/signing.properties")
     val releaseSigning = if (signing.isFile) signingConfigs.create("release") {
         val p = Properties().apply { signing.inputStream().use { load(it) } }
-        storeFile = file(p.getProperty("storeFile"))
-        storePassword = p.getProperty("storePassword")
-        keyAlias = p.getProperty("keyAlias")
-        keyPassword = p.getProperty("keyPassword")
+        fun prop(k: String): String = p.getProperty(k) ?: throw GradleException("$signing has no $k")
+        storeFile = file(prop("storeFile"))
+        storePassword = prop("storePassword")
+        keyAlias = prop("keyAlias")
+        keyPassword = prop("keyPassword")
     } else null
 
     buildTypes {

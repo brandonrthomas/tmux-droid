@@ -29,7 +29,9 @@ import java.io.InputStream
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -59,8 +61,14 @@ data class SearchHit(val server: String, val result: SearchResult)
 data class FileShown(val key: Long, val path: String, val kind: String = "", val line: Int? = null,
                      val text: String? = null, val image: ImageBitmap? = null)
 
-/** A file the viewer can't show, waiting for "Save to Downloads?" ([Hub.saveAsk]): [save] or [Hub.dismissSave]. */
-class SaveAsk(val path: String, val size: Long, val save: () -> Unit)
+/**
+ * A tapped file link waiting for the user's choice ([Hub.fileAsk]): [size] is null while the helper is
+ * asked; then [view] (null for a file the viewer can't show, or one too big) and [save] (download, and
+ * open it in another app if `open`). A link's label hides its target, so nothing is fetched whole or
+ * saved unasked.
+ */
+data class FileAsk(val key: Long, val path: String, val size: Long? = null,
+                   val view: (() -> Unit)? = null, val save: ((open: Boolean) -> Unit)? = null)
 
 /** Conversation search across servers; `pending` counts servers still searching. */
 data class SearchState(val query: String, val pending: Int, val hits: List<SearchHit>, val errors: List<String> = emptyList())
@@ -141,6 +149,8 @@ class Hub(private val app: Application) {
 
     /** Unsent composer text per pane, kept while the app runs (leaving a thread keeps its draft). */
     val drafts = mutableMapOf<PaneRef, String>()
+    /** The agent's input-line text a pane's composer took (Send replaces it there), kept with the draft. */
+    val adoptedInput = mutableMapOf<PaneRef, String>()
     /** Panes last left in screen view (chat-capable panes open in chat view otherwise), kept while the app runs. */
     val screenView = mutableSetOf<PaneRef>()
     /** Each opened pane as last listed, so one that is gone keeps its title and chat view; kept while the app runs. */
@@ -208,7 +218,7 @@ class Hub(private val app: Application) {
         }
         // Read on IO, applied on Main, so `connections` is only touched from the main thread.
         scope.launch {
-            val configs = withContext(Dispatchers.IO) { loadConfigs() }
+            val configs = withContext(Dispatchers.IO) { loadConfigs().also(hostKeys::lostFor) }
             configs.forEach { applyConfig(it) }
         }
     }
@@ -272,7 +282,7 @@ class Hub(private val app: Application) {
     private fun applyConfig(cfg: ServerConfig) {
         _servers.update { it + (cfg.name to ServerState(cfg)) }
         if (!cfg.enabled) return
-        val conn = AgentConnection(cfg, keys, hostKeys, scope)
+        val conn = AgentConnection(cfg, keys::keyProvider, hostKeys.verifier(), scope)
         conn.setBackground(!uiVisible)
         connections[cfg.name] = conn
         watchers[cfg.name] = listOf(
@@ -452,18 +462,27 @@ class Hub(private val app: Application) {
     val needsSession: StateFlow<List<String>> = _needsSession
 
     private fun sessionPref(server: String) = "tmuxSession:$server"
+    private fun noAskPref(server: String) = "tmuxSessionNoAsk:$server"
+
+    /** Servers the app itself is asking about (not the user, through the server's pill). Main thread. */
+    private val autoAsked = mutableSetOf<String>()
+    fun askedByApp(server: String) = server in autoAsked
+
+    /** Asks on connect, unless the user said not to for this server. */
+    private fun autoAsk(server: String) {
+        if (prefs.getBoolean(noAskPref(server), false)) return
+        autoAsked += server
+        askSession(server)
+    }
 
     /** On connect: tell the helper which session to work on, or ask the user if none was chosen yet. */
     private fun applySession(server: String, hello: Hello) {
         if ("session" !in hello.ops) return  // an older helper: every session's panes
         val chosen = prefs.getString(sessionPref(server), null)
-        if (chosen == null) {
-            _needsSession.update { if (server in it) it else it + server }
-            return
-        }
+        if (chosen == null) return autoAsk(server)
         scope.launch {
             runCatching { conn(server).request("session", args("session" to chosen)) }
-                .onFailure { _needsSession.update { if (server in it) it else it + server } }  // gone: ask again
+                .onFailure { autoAsk(server) }  // gone: ask again
         }
     }
 
@@ -475,8 +494,8 @@ class Hub(private val app: Application) {
     /** Show only [name]'s panes for [server] from now on (kept across restarts). */
     suspend fun chooseSession(server: String, name: String) {
         conn(server).request("session", args("session" to name))
-        prefs.edit().putString(sessionPref(server), name).apply()
-        _needsSession.update { it - server }
+        prefs.edit().putString(sessionPref(server), name).remove(noAskPref(server)).apply()
+        skipSessionPick(server)
     }
 
     suspend fun createSession(server: String, name: String) {
@@ -484,8 +503,12 @@ class Hub(private val app: Application) {
         chooseSession(server, name.trim())
     }
 
-    /** Not now: the server shows every session's panes until the next start asks again. */
-    fun skipSessionPick(server: String) = _needsSession.update { it - server }
+    /** Closes the question. [forGood]: no asking on connect any more, until a session is chosen (the server's pill asks). */
+    fun skipSessionPick(server: String, forGood: Boolean = false) {
+        if (forGood) prefs.edit().putBoolean(noAskPref(server), true).apply()
+        autoAsked -= server
+        _needsSession.update { it - server }
+    }
 
     fun askSession(server: String) = _needsSession.update { if (server in it) it else it + server }
 
@@ -502,7 +525,8 @@ class Hub(private val app: Application) {
     /** Any thread. Null for events with nothing heavy to decode, or for a pane that isn't open. */
     private fun decode(server: String, ev: JsonObject): Decoded? = when (ev["ev"]?.jsonPrimitive?.contentOrNull) {
         "panes" -> (ev["panes"] as? JsonArray)?.let {
-            Decoded.Panes(decodeList(Pane.serializer(), it), ev["session"]?.jsonPrimitive?.contentOrNull,
+            // A pane of a window linked into two sessions is listed twice by helpers before 0.4.0.
+            Decoded.Panes(decodeList(Pane.serializer(), it).distinctBy { p -> p.id }, ev["session"]?.jsonPrimitive?.contentOrNull,
                 (ev["paneIds"] as? JsonArray)?.mapNotNull { id -> id.jsonPrimitive.contentOrNull }?.toSet())
         }
         "screen" -> if (isOpen(server, ev)) Decoded.Scr(json.decodeFromJsonElement(Screen.serializer(), ev)) else null
@@ -516,6 +540,7 @@ class Hub(private val app: Application) {
     }
 
     private fun onEvent(server: String, ev: JsonObject, decoded: Decoded?) {
+        lastEventAt[server] = android.os.SystemClock.elapsedRealtime()
         when (ev["ev"]?.jsonPrimitive?.contentOrNull) {
             "hello" -> resync += server
             "panes" -> {
@@ -536,7 +561,8 @@ class Hub(private val app: Application) {
                         _model.value = null to null
                         // Opened again, the helper reads the new file from the start: it sends nothing
                         // when the agent goes back to a file it was already following (/resume after /clear).
-                        paneRequest(server, "open", ref.pane)
+                        // Not in the background, where `open` would zoom the user's tmux window: coming back opens it.
+                        if (uiVisible) paneRequest(server, "open", ref.pane)
                     }
                 }
                 // One session shown: prune against every pane on the server, so other sessions' pins stay.
@@ -576,6 +602,7 @@ class Hub(private val app: Application) {
             "screen" -> {
                 val scr = (decoded as? Decoded.Scr)?.screen ?: return
                 if (_open.value == PaneRef(server, scr.pane)) {
+                    lastViewUpdate = android.os.SystemClock.elapsedRealtime()
                     _screen.value = scr
                     when {
                         scr.historyReset -> _scrollback.value = scrollbackReset(scr.history, ++scrollbackEpoch)
@@ -585,6 +612,7 @@ class Hub(private val app: Application) {
             }
             "messages" -> {
                 if (!isOpen(server, ev)) return
+                lastViewUpdate = android.os.SystemClock.elapsedRealtime()
                 val msgs = (decoded as? Decoded.Messages)?.msgs ?: return
                 val initial = ev["initial"]?.jsonPrimitive?.booleanOrNull == true
                 if (initial) {
@@ -617,8 +645,9 @@ class Hub(private val app: Application) {
         val prev = _open.value
         if (prev == ref) return
         _open.value = ref
+        lastViewUpdate = android.os.SystemClock.elapsedRealtime()
         _files.value = emptyList()
-        _saveAsk.value = null
+        _fileAsk.value = null
         _error.value = null  // a note about the last thread ("key input not sent") isn't about this one
         _screen.value = null
         _scrollback.value = Scrollback(++scrollbackEpoch)
@@ -661,13 +690,81 @@ class Hub(private val app: Application) {
     private fun inputLock(server: String) = inputLocks.getOrPut(server) { Mutex() }
 
     // Input goes to the pane of the screen it was typed on ([ref]), never to whatever `_open` is now.
-    private fun input(ref: PaneRef, op: String, args: JsonObject) {
+    private fun input(ref: PaneRef, op: String, args: JsonObject, onFail: (String) -> Unit = ::inputFailed) {
         val order = inputLock(ref.server)
-        scope.launch { order.withLock { connections[ref.server]?.input(op, args) } }
+        scope.launch { order.withLock { connections[ref.server]?.input(op, args, onFail = onFail) ?: onFail(NOT_SENT) } }
     }
 
-    fun send(ref: PaneRef, text: String) =
-        input(ref, "send", args("pane" to ref.pane, "text" to text, "enter" to true))
+    private fun inputFailed(error: String) {
+        _error.value = inputError("Input", error)
+    }
+
+    /** What a failed `send` of [text] does: the text goes back to its thread's composer, or its draft when that thread is closed. */
+    private fun giveBack(ref: PaneRef, text: String): (String) -> Unit = { error ->
+        scope.launch {
+            val note = inputError("Message", error)
+            if (_open.value != ref) {
+                drafts[ref] = listOfNotNull(drafts[ref]?.ifBlank { null }, text).joinToString("\n")
+                _error.value = "$note. It is back in its thread's draft."
+            }
+            _sendFailed.tryEmit(SendFailed(ref, text, note))
+        }
+    }
+
+    /** [replace]: the helper empties the agent's input line first (it holds the message the composer took from it). */
+    fun send(ref: PaneRef, text: String, replace: Boolean = false, shownPrompt: String? = null) {
+        val watch = watchSend(ref)
+        val failed = if (text.isEmpty()) ::inputFailed else giveBack(ref, text)
+        input(ref, "send", args("pane" to ref.pane, "text" to text, "enter" to true, "replace" to replace, "prompt" to shownPrompt)) {
+            watch.cancel()  // nothing will come: its reload would hide why
+            failed(it)
+        }
+    }
+
+    /** A message the helper refused or couldn't deliver, so the composer can take [text] back. */
+    data class SendFailed(val ref: PaneRef, val text: String, val error: String)
+    private val _sendFailed = MutableSharedFlow<SendFailed>(extraBufferCapacity = 16)
+    val sendFailed: SharedFlow<SendFailed> = _sendFailed
+
+    /** One tap on the card of [prompt]: exactly one of [option] / [apply] (indexes into its lists) or [effort] ("Left" / "Right"). */
+    fun pick(ref: PaneRef, prompt: Prompt, option: Int? = null, apply: Int? = null, effort: String? = null) {
+        val hello = (_servers.value[ref.server]?.status as? ConnStatus.Connected)?.hello
+            ?: return inputFailed(NOT_SENT)  // never queued: the menu may be gone by then
+        if ("pick" in hello.ops && prompt.id.isNotEmpty()) return input(ref, "pick",
+            args("pane" to ref.pane, "prompt" to prompt.id, "option" to option, "apply" to apply, "effort" to effort))
+        // tmux types the key "10" as 1, then 0, and the 1 answers option 1.
+        if (option != null && prompt.options[option].let { it.keys.isEmpty() && it.key.toIntOrNull() in 10..99 })
+            return inputFailed("options past 9 need a newer helper on ${ref.server}, or the arrow keys")
+        val keys = option?.let { promptKeys(prompt.options[it]) } ?: apply?.let { promptKeys(prompt.apply[it]) } ?: listOfNotNull(effort)
+        keys(ref, *keys.toTypedArray())
+    }
+
+    /** When the open pane's last screen or messages event came (elapsedRealtime); per server, any event. */
+    private var lastViewUpdate = 0L
+    private val lastEventAt = mutableMapOf<String, Long>()
+
+    /**
+     * A message sent to the open pane is normally followed by a screen event within a second (the
+     * pane echoes it). Sometimes nothing came until the thread was left and opened again (cause not
+     * found yet, 2026-12-20): after 4 s without one, reload the view the way reopening does, and say
+     * so with what the link looked like, so a repeat can be traced.
+     */
+    private fun watchSend(ref: PaneRef): Job {
+        val sent = android.os.SystemClock.elapsedRealtime()
+        return scope.launch {
+            delay(4_000)
+            // Offline, a send is queued and nothing can come: reloading would only blank the last view.
+            if (_open.value != ref || lastViewUpdate >= sent || !uiVisible ||
+                _servers.value[ref.server]?.status !is ConnStatus.Connected) return@launch
+            val st = _servers.value[ref.server]?.status
+            val quiet = lastEventAt[ref.server]?.let { (android.os.SystemClock.elapsedRealtime() - it) / 1000 }
+            _open.value = null
+            openPane(ref)  // clears the error line: the note goes after
+            sendMode(ref.server)  // a helper left in background mode would send this one view and stop again
+            _error.value = "No update 4 s after sending, so the view was reloaded (link: ${st?.javaClass?.simpleName ?: "none"}, " +
+                "last event from ${ref.server} ${quiet?.let { "${it}s ago" } ?: "never"})"
+        }
+    }
 
     fun keys(ref: PaneRef, vararg names: String) =
         input(ref, "keys", args("pane" to ref.pane, "keys" to names.toList()))
@@ -774,7 +871,7 @@ class Hub(private val app: Application) {
      * pane no longer runs one of them (the paths would land in a shell), or while the server is offline (queued
      * pastes would replay without the pause). Null when sent.
      */
-    fun sendWithImages(ref: PaneRef, text: String): String? {
+    fun sendWithImages(ref: PaneRef, text: String, replace: Boolean = false, shownPrompt: String? = null): String? {
         val atts = _attachments.value[ref].orEmpty()
         if (atts.any { it.path == null && it.error == null }) return "An attachment is still uploading. Send again in a moment."
         if (atts.any { it.error != null }) return "An attachment failed: remove the failed attachment (✕) or tap it to retry."
@@ -790,15 +887,23 @@ class Hub(private val app: Application) {
         if (c == null || st.status !is ConnStatus.Connected) return "Not connected to ${ref.server}: nothing was sent."
         // An image path pasted on its own becomes "[Image #N]"; any other file's path stays text, so it
         // gets a space after it to keep it apart from what follows (Claude can read the file there).
-        val paths = atts.mapNotNull { a -> a.path?.let { if (a.image) it else "$it " } }
+        val paths = atts.mapNotNull { a -> a.path?.let { a to if (a.image) it else "$it " } }
         _attachments.update { it - ref }
         val order = inputLock(ref.server)
         scope.launch {
             order.withLock {
-                for (p in paths) c.input("send", args("pane" to ref.pane, "text" to p, "enter" to false))
+                for ((i, ap) in paths.withIndex()) {
+                    val (a, p) = ap
+                    c.input("send", args("pane" to ref.pane, "text" to p, "enter" to false,
+                        "replace" to (replace && i == 0), "prompt" to shownPrompt), queue = false) {
+                        _attachments.update { m -> m + (ref to m[ref].orEmpty() + a) }
+                        _error.value = inputError("Attachment", it)
+                    }
+                }
                 if (paths.isNotEmpty()) delay(300)
-                if (text.isEmpty()) c.input("keys", args("pane" to ref.pane, "keys" to listOf("Enter")))
-                else c.input("send", args("pane" to ref.pane, "text" to text, "enter" to true))
+                // An empty text is a bare Enter, as a `send` so that [shownPrompt] guards it too.
+                c.input("send", args("pane" to ref.pane, "text" to text, "enter" to true, "replace" to (replace && paths.isEmpty()),
+                    "prompt" to shownPrompt), queue = false, onFail = if (text.isEmpty()) ::inputFailed else giveBack(ref, text))
             }
         }
         return null
@@ -881,16 +986,17 @@ class Hub(private val app: Application) {
     val files: StateFlow<List<FileShown>> = _files
     private var fileKeys = 0L
     fun closeFile() = _files.update { it.dropLast(1) }
-    private val _saveAsk = MutableStateFlow<SaveAsk?>(null)
+    private val _fileAsk = MutableStateFlow<FileAsk?>(null)
     /** A save waiting for the user: a link's label hides its target, so nothing is saved unasked. */
-    val saveAsk: StateFlow<SaveAsk?> = _saveAsk
-    fun dismissSave() { _saveAsk.value = null }
+    val fileAsk: StateFlow<FileAsk?> = _fileAsk
+    fun dismissFileAsk() { _fileAsk.value = null }
 
     /**
-     * Opens a file link tapped in the open thread ([isFileLink]): the helper resolves [target] against
-     * the pane's agent folder, or [base] (the folder of the file it was tapped in). Markdown and text up
-     * to [FILE_VIEW_MAX] and images open in a viewer ([files]); anything else is offered for saving to Downloads ([saveAsk]).
-     * Errors and saves are toasts, which show over a viewer too. Main thread.
+     * A file link tapped in the open thread ([isFileLink]): the helper resolves [target] against the
+     * pane's agent folder, or [base] (the folder of the file it was tapped in), and sends its kind,
+     * size and first chunk. Then the user picks ([fileAsk]): View for markdown, text, web pages and
+     * images up to [FILE_VIEW_MAX] (the viewer, [files]), or Download (to Downloads, optionally opened
+     * in another app). Errors and saves are toasts, which show over a viewer too. Main thread.
      */
     fun openFileLink(target: String, base: String? = null) {
         val ref = _open.value ?: return
@@ -899,33 +1005,53 @@ class Hub(private val app: Application) {
         if ("file" !in ((_servers.value[ref.server]?.status as? ConnStatus.Connected)?.hello?.ops ?: emptyList()))
             return toast("Update the helper on ${ref.server} to open file links")
         val key = ++fileKeys
-        _files.update { it + FileShown(key, t) }
+        _fileAsk.value = FileAsk(key, t)  // shows at once, "checking" until the reply
         scope.launch {
             try {
                 val r = c.request("file", args("pane" to ref.pane, "path" to t, "base" to base), timeoutMs = 60_000)
                 val path = r["path"]?.jsonPrimitive?.contentOrNull ?: t
                 val kind = r["kind"]?.jsonPrimitive?.contentOrNull ?: "other"
                 val size = r["size"]?.jsonPrimitive?.longOrNull ?: 0L
-                var bytes = withContext(Dispatchers.Default) { Base64.decode(r["data"]?.jsonPrimitive?.contentOrNull ?: "", Base64.DEFAULT) }
-                if (kind == "other") {
-                    _files.update { l -> l.filter { it.key != key } }
-                    val first = bytes
-                    _saveAsk.value = SaveAsk(path, size) {
-                        _saveAsk.value = null
-                        scope.launch {
-                            try {
-                                if (size > first.size) toast("Saving ${path.substringAfterLast('/')}…")  // more chunks to fetch
-                                toast("Saved ${saveToDownloads(c, ref, path, size, first)} to Downloads")
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                toast("Can't save $path: ${e.message ?: e.javaClass.simpleName}")
-                            }
-                        }
-                    }
-                    return@launch
-                }
-                if (size > FILE_VIEW_MAX) throw AgentError("too big to view (${size / 1024} KB; the viewer takes ${FILE_VIEW_MAX / 1024} KB)")
+                val line = r["line"]?.jsonPrimitive?.intOrNull
+                val first = withContext(Dispatchers.Default) { Base64.decode(r["data"]?.jsonPrimitive?.contentOrNull ?: "", Base64.DEFAULT) }
+                if (_fileAsk.value?.key != key) return@launch  // cancelled meanwhile
+                val viewable = kind != "other" && size <= FILE_VIEW_MAX
+                _fileAsk.value = FileAsk(key, path, size,
+                    view = if (viewable) ({ _fileAsk.value = null; viewFile(c, ref, path, kind, size, line, first) }) else null,
+                    save = { open -> _fileAsk.value = null; download(c, ref, path, size, first, open) })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (_fileAsk.value?.key == key) _fileAsk.value = null
+                toast("Can't open $t: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** Downloads the file a viewer shows (its Download button): fetched again, as bytes. */
+    fun downloadFile(path: String) {
+        val ref = _open.value ?: return
+        val c = connections[ref.server] ?: return toast("${ref.server} is not connected")
+        scope.launch {
+            try {
+                val r = c.request("file", args("pane" to ref.pane, "path" to "file://" + Uri.encode(path, "/")), timeoutMs = 60_000)
+                val first = withContext(Dispatchers.Default) { Base64.decode(r["data"]?.jsonPrimitive?.contentOrNull ?: "", Base64.DEFAULT) }
+                download(c, ref, path, r["size"]?.jsonPrimitive?.longOrNull ?: first.size.toLong(), first, open = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast("Can't save $path: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** The rest of a file after its [first] chunk, then the viewer for it. */
+    private fun viewFile(c: AgentConnection, ref: PaneRef, path: String, kind: String, size: Long, line: Int?, first: ByteArray) {
+        val key = ++fileKeys
+        _files.update { it + FileShown(key, path) }  // a spinner until it has loaded
+        scope.launch {
+            try {
+                var bytes = first
                 while (bytes.size < size) {  // the helper sends a file in chunks
                     val more = c.request("file", args("pane" to ref.pane, "path" to "file://" + Uri.encode(path, "/"),
                         "offset" to bytes.size), timeoutMs = 60_000)
@@ -938,13 +1064,29 @@ class Hub(private val app: Application) {
                     val bmp = withContext(Dispatchers.Default) { decodeBounded(2048) { bytes.inputStream() } }
                         ?: throw AgentError("not an image this phone can decode")
                     FileShown(key, path, kind, image = bmp.asImageBitmap())
-                } else FileShown(key, path, kind, r["line"]?.jsonPrimitive?.intOrNull, String(bytes, Charsets.UTF_8))
+                } else FileShown(key, path, kind, line, String(bytes, Charsets.UTF_8))
                 _files.update { l -> l.map { if (it.key == key) shown else it } }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _files.update { l -> l.filter { it.key != key } }
-                toast("Can't open $t: ${e.message ?: e.javaClass.simpleName}")
+                toast("Can't open $path: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** Saves a file to Downloads from its [first] chunk on, then opens it in another app if [open]. */
+    private fun download(c: AgentConnection, ref: PaneRef, path: String, size: Long, first: ByteArray, open: Boolean) {
+        scope.launch {
+            try {
+                if (size > first.size) toast("Saving ${path.substringAfterLast('/')}…")  // more chunks to fetch
+                val (name, uri) = saveToDownloads(c, ref, path, size, first)
+                toast("Saved $name to Downloads")
+                if (open) openSaved(uri, name)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                toast("Can't save $path: ${e.message ?: e.javaClass.simpleName}")
             }
         }
     }
@@ -954,7 +1096,7 @@ class Hub(private val app: Application) {
      * comes by `offset`, a chunk per request. Returns the saved name (MediaStore may add " (1)"). A
      * half-written file is deleted.
      */
-    private suspend fun saveToDownloads(c: AgentConnection, ref: PaneRef, path: String, size: Long, first: ByteArray): String {
+    private suspend fun saveToDownloads(c: AgentConnection, ref: PaneRef, path: String, size: Long, first: ByteArray): Pair<String, Uri> {
         val name = path.substringAfterLast('/')
         val cr = app.contentResolver
         val values = ContentValues().apply {
@@ -986,16 +1128,27 @@ class Hub(private val app: Application) {
             runCatching { cr.delete(uri, null, null) }
             throw e
         }
-        return runCatching {
+        return (runCatching {
             cr.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
-        }.getOrNull() ?: name
+        }.getOrNull() ?: name) to uri
+    }
+
+    /** Hands a file saved to Downloads to an app that opens its type (a zip to Files, a PDF to a reader). */
+    private fun openSaved(uri: Uri, name: String) {
+        val mime = app.contentResolver.getType(uri)
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "*/*"
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (view.resolveActivity(app.packageManager) == null) return toast("No app here opens $name; it is in Downloads")
+        runCatching {
+            app.startActivity(Intent.createChooser(view, "Open $name").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }.onFailure { toast("No app here opens $name; it is in Downloads") }
     }
 
     private fun toast(text: String) = Toast.makeText(app, text, Toast.LENGTH_LONG).show()
 
     /** Text pasted into [ref]'s pane with no Enter (bracketed paste, as `send` does). */
-    fun paste(ref: PaneRef, text: String) =
-        input(ref, "send", args("pane" to ref.pane, "text" to text, "enter" to false))
+    fun paste(ref: PaneRef, text: String, replace: Boolean = false) =
+        input(ref, "send", args("pane" to ref.pane, "text" to text, "enter" to false, "replace" to replace), giveBack(ref, text))
 
     /** What the provider says about a picked file. [size] is null when it doesn't say. */
     private data class PickedFile(val name: String, val mime: String, val size: Long?, val image: Boolean)
@@ -1132,13 +1285,19 @@ class Hub(private val app: Application) {
 
     // ---- foreground / background ----
 
+    /** Started activities: a notification tap over a file picker makes a second MainActivity, and either may stop first. */
+    private var started = 0
+
     /** Called by MainActivity onStart/onStop. */
-    fun setUiVisible(visible: Boolean) {
+    fun activityStarted() { if (++started == 1) setUiVisible(true) }
+    fun activityStopped() { if (--started == 0) setUiVisible(false) }
+
+    private fun setUiVisible(visible: Boolean) {
         uiVisible = visible
         idleStop?.cancel()
         connections.values.forEach { it.setBackground(!visible) }
         if (visible) {
-            connections.values.forEach { it.start() }
+            connections.values.forEach { it.wake() }
             notifier.cancelAll()
         } else if (!_watching.value) {
             // Nothing to watch for: drop the connections once the app has been away a minute.
@@ -1174,9 +1333,12 @@ class Hub(private val app: Application) {
     }
 
     private fun sendMode(server: String) {
-        val mode = if (uiVisible) "foreground" else "background"
+        val lock = paneLocks.getOrPut(server) { Mutex() }
         scope.launch {
-            runCatching { connections[server]?.request("mode", args("mode" to mode)) }
+            // In order, and read once it's this one's turn: a "background" that arrives last stops the open pane's updates.
+            lock.withLock {
+                runCatching { connections[server]?.request("mode", args("mode" to if (uiVisible) "foreground" else "background")) }
+            }
             // The agent forgets the open pane on background mode and on a reconnect: re-open it.
             val ref = _open.value
             if (uiVisible && ref?.server == server) paneRequest(server, "open", ref.pane)
@@ -1205,3 +1367,7 @@ class Hub(private val app: Application) {
         }
     }
 }
+
+/** The user's words for a failed input: [error] is the helper's reply, [NOT_SENT] or [MAY_NOT_HAVE_ARRIVED]. */
+internal fun inputError(what: String, error: String): String =
+    if (error.startsWith("menu changed")) "$what not sent: the menu on screen changed first. Check it and try again" else "$what: $error"

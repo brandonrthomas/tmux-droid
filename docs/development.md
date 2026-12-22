@@ -78,7 +78,7 @@ agent/dev/e2e.sh down      # undo everything
 
 ### `up`
 
-1. Kills any previous test server and recreates the test directory (`$TDROID_E2E_DIR`, default `/tmp/tdroid-e2e-$USER`).
+1. Kills any previous test server and recreates the test directory (`$TDROID_E2E_DIR`, default `/tmp/tdroid-e2e-$USER`; it refuses an existing folder it didn't make).
 2. Writes a fake `~/.claude` there: a seeded transcript titled "e2e chat" (a user question, thinking, a Bash tool call with its result, a markdown reply, and a hidden `<system-reminder>`).
 3. Starts tmux server `tdroid-e2e` with session `demo` and five windows:
    - `shell`: `bash --norc` in the repo;
@@ -92,7 +92,7 @@ agent/dev/e2e.sh down      # undo everything
 
 ### `down`
 
-- Points `~/.local/bin/tdroid-agent` back at the repo's `agent/tdroid_agent.py` (as a symlink, even if it was a copy before `up`).
+- Puts back what `~/.local/bin/tdroid-agent` was before `up`, a symlink or a copy (`up` keeps it as `tdroid-agent.e2e-saved`).
 - Stops helpers started through the shim, kills the test server and removes its socket.
 - **Always run `down` when finished.** Until then, every phone connecting to this server sees only the test panes.
 

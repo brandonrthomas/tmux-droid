@@ -80,11 +80,14 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -114,6 +117,7 @@ import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
 import com.mikepenz.markdown.model.markdownAnnotator
 import com.mikepenz.markdown.model.markdownAnnotatorConfig
+import com.mikepenz.markdown.model.rememberMarkdownState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.ColumnScope
@@ -194,6 +198,7 @@ import androidx.compose.ui.semantics.semantics
 import com.mikepenz.markdown.compose.LocalMarkdownColors
 import com.mikepenz.markdown.compose.LocalMarkdownDimens
 import com.mikepenz.markdown.compose.LocalMarkdownPadding
+import com.mikepenz.markdown.compose.LocalMarkdownTypography
 import com.mikepenz.markdown.compose.components.markdownComponents
 import com.mikepenz.markdown.compose.elements.MarkdownCodeBackground
 import com.mikepenz.markdown.compose.elements.MarkdownCodeBlock
@@ -209,6 +214,7 @@ import org.intellij.markdown.ast.getTextInNode
 import org.intellij.markdown.flavours.gfm.GFMElementTypes
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
@@ -533,18 +539,37 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
     LaunchedEffect(ref, showScreen) { if (showScreen) vm.screenView += ref else vm.screenView -= ref }
     var wrap by rememberSaveable { mutableStateOf(false) }
     var draft by rememberSaveable(ref) { mutableStateOf(vm.drafts[ref] ?: "") }
+    // The Hub's copy is newer than the saved one when a message came back while this thread wasn't on screen.
+    remember(ref) { vm.drafts[ref]?.let { if (it != draft) draft = it }; ref }
+    // A message that came back undelivered while the box held a new draft: offered over the composer.
+    var returned by remember(ref) { mutableStateOf("") }
+    fun withReturned() = listOf(returned, draft).filter { it.isNotEmpty() }.joinToString("\n")
     // The field's own value (text + cursor). When `draft` changes from outside (a snippet, a file's path,
     // a send), the cursor goes to the end; while typing, the field keeps its cursor.
     var draftField by remember(ref) { mutableStateOf(TextFieldValue(draft, TextRange(draft.length))) }
-    LaunchedEffect(ref, draft) { if (draft.isEmpty()) vm.drafts.remove(ref) else vm.drafts[ref] = draft }
+    LaunchedEffect(ref, draft, returned) { withReturned().let { if (it.isEmpty()) vm.drafts.remove(ref) else vm.drafts[ref] = it } }
     // Sticky modifiers: latched by a tap, applied to the next key chip or to what Send sends, then released.
     var ctrl by rememberSaveable(ref) { mutableStateOf(false) }
     var alt by rememberSaveable(ref) { mutableStateOf(false) }
     var shift by rememberSaveable(ref) { mutableStateOf(false) }
     var armed by remember(ref) { mutableStateOf(listOf<KeyButton>()) }  // the user's toggle buttons, on until the next key
     fun modified(key: String) = modifiedKey(key, ctrl, alt, shift)
+    // One ^C only readies an agent's exit, for under a second (0.8 s in Claude), and only its screen says
+    // so. For 4 s after that the banner says it here, and the next ^C goes twice, which exits for sure.
+    var exitArmed by remember(ref) { mutableStateOf(false) }
+    val exitShown = remember(screen?.text, isChat) { isChat && exitHint(screen?.text.orEmpty()) }
+    LaunchedEffect(exitShown) { if (exitShown) exitArmed = true else { delay(4000); exitArmed = false } }
+    // Esc right after sending: Claude withdraws the message and puts its text back in its input line. For
+    // 3 s after an Esc from here, an empty composer takes what shows up there.
+    var escSent by remember(ref) { mutableIntStateOf(0) }
+    var escArmed by remember(ref) { mutableStateOf(false) }
+    LaunchedEffect(ref, escSent) { if (escSent > 0) { escArmed = true; delay(3000); escArmed = false } }
     fun sendKey(key: String) {
-        vm.keys(ref, *armedKeys(if (ctrl || alt || shift) modified(key) else key, armed).toTypedArray())
+        val keys = armedKeys(if (ctrl || alt || shift) modified(key) else key, armed)
+        if (keys.lastOrNull() == "Escape") escSent++
+        val exit = exitArmed && isChat && keys == listOf("C-c")
+        vm.keys(ref, *(if (exit) keys + keys else keys).toTypedArray())
+        if (exit) exitArmed = false
         ctrl = false; alt = false; shift = false; armed = emptyList()
     }
     // Live mode: every keyboard edit goes straight to the pane. The field holds a few spaces (so a
@@ -573,7 +598,33 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
         flush()
     } }
     LaunchedEffect(live) { if (live) liveFocus.requestFocus() }
+    // The agent's input line (screen `input`): Claude's and Codex's rewind close their menu on your old message
+    // there. An empty composer takes it to edit, and Send then replaces it (`adopted`: the text taken).
+    var armedInput by remember(ref) { mutableStateOf(true) }
+    var adopted by remember(ref) { mutableStateOf(vm.adoptedInput[ref]) }
+    LaunchedEffect(ref, adopted) { val a = adopted; if (a == null) vm.adoptedInput.remove(ref) else vm.adoptedInput[ref] = a }
+    // The last message sent in place of an adopted one: if it comes back, the input line still holds that one.
+    var sentOver by remember(ref) { mutableStateOf<Pair<String, String>?>(null) }
+    LaunchedEffect(ref) {
+        vm.sendFailed.collect { f ->
+            if (f.ref != ref) return@collect
+            if (draft.isEmpty()) draft = f.text else returned = listOf(returned, f.text).filter { it.isNotEmpty() }.joinToString("\n")
+            if (adopted == null) adopted = sentOver?.takeIf { it.first == f.text }?.second
+            vm.reportError(f.error)
+        }
+    }
+    LaunchedEffect(screen) {
+        val s = screen?.takeIf { it.pane == ref.pane } ?: return@LaunchedEffect  // not the last thread's
+        inputToAdopt(draft, live, s.input, armedInput || escArmed)?.let { draft = it; adopted = it }
+        if (s.input == "") adopted = null
+        armedInput = inputArmed(armedInput, s.prompt != null, s.input)
+    }
+    // Text that stays in the input line for a moment: what a Send pastes is there only until its Enter.
+    var heldInput by remember(ref) { mutableStateOf<String?>(null) }
+    LaunchedEffect(ref, screen?.input) { heldInput = null; delay(800); heldInput = screen?.input }
+    val ctx = LocalContext.current
     var menu by remember { mutableStateOf(false) }
+    var agentMenu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var killing by remember { mutableStateOf(false) }
     var splitting by remember { mutableStateOf(false) }
@@ -624,20 +675,49 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
     )
     // A file link tapped in this thread (Hub.openFileLink): the newest one opened, over the thread.
     val files by vm.files.collectAsStateWithLifecycle()
-    files.lastOrNull()?.let { f -> if (!LocalLocked.current) key(f.key) { FileViewer(f, vm::closeFile, vm::openFileLink) } }
-    val saveAsk by vm.saveAsk.collectAsStateWithLifecycle()
-    saveAsk?.let { ask ->
+    files.lastOrNull()?.let { f -> if (!LocalLocked.current) key(f.key) { FileViewer(f, vm::closeFile, vm::openFileLink, vm::downloadFile) } }
+    val fileAsk by vm.fileAsk.collectAsStateWithLifecycle()
+    fileAsk?.let { ask ->
         AlertDialog(
-            onDismissRequest = vm::dismissSave,
-            title = { Text("Save to Downloads?") },
-            text = { Text("${ask.path}\n${ask.size / 1024} KB", style = monoSmall) },
-            confirmButton = { TextButton(onClick = ask.save) { Text("Save") } },
-            dismissButton = { TextButton(onClick = vm::dismissSave) { Text("Cancel") } },
+            onDismissRequest = vm::dismissFileAsk,
+            title = { Text(ask.path.substringAfterLast('/').ifEmpty { ask.path }, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(ask.path, style = monoSmall)
+                    Text(ask.size?.let { sizeText(it) } ?: "Checking…", style = MaterialTheme.typography.labelMedium, color = Tone.Muted)
+                }
+            },
+            confirmButton = {
+                Row {
+                    ask.save?.let { save ->
+                        TextButton(onClick = { save(false) }) { Text("Download") }
+                        if (ask.view == null) TextButton(onClick = { save(true) }) { Text("Download & open") }
+                    }
+                    ask.view?.let { TextButton(onClick = it) { Text("View") } }
+                }
+            },
+            dismissButton = { TextButton(onClick = vm::dismissFileAsk) { Text("Cancel") } },
         )
     }
 
-    // A menu on screen means waiting, even before the 5 s state poll catches up.
-    val state = if (gone) null else if (screen?.prompt != null) "waiting" else pane?.claude?.state
+    // A menu on screen means waiting, a busy line working, even before the 5 s state poll catches up.
+    val state = if (gone) null else if (screen?.prompt != null) "waiting"
+        else if (isChat && screen?.status != null) "working" else pane?.claude?.state
+    // A menu Claude waits on with no card (one the helper can't read) takes typed text and Enter all the same.
+    // A visible input line means no menu: an idle Claude can read "waiting" (its idle Notification hook on a
+    // screen the parser isn't sure of), and Send must not lock then.
+    val unrecognised = isChat && state == "unknown" && screen?.input == null
+    var stateKnown by remember(ref) { mutableStateOf(false) }
+    var layoutUnknown by remember(ref) { mutableStateOf(false) }
+    LaunchedEffect(ref, isChat, unrecognised) {
+        layoutUnknown = false
+        if (unrecognised) { delay(unknownDelay(stateKnown)); layoutUnknown = true } else stateKnown = isChat
+    }
+    val menuUp = menuUp(screen?.prompt != null, state, screen?.input) || layoutUnknown
+    // The menu card's last tap that counted (tapCounts): one tap answers one menu.
+    var picked by remember(ref) { mutableStateOf<Prompt?>(null) }
+    var pickedAt by remember(ref) { mutableLongStateOf(0L) }
+    LaunchedEffect(error, screen?.prompt == null) { if (error != null || screen?.prompt == null) picked = null }
     Scaffold(
         containerColor = Tone.Ink,
         topBar = {
@@ -651,13 +731,15 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 // State and server keep their width; the model and the folder share what is left.
                                 stateLabel(state)?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = stateColor(state)!!, softWrap = false) }
-                                // The agent's model and effort, from its session file (chat-capable panes only).
+                                // The agent's model and effort, from its session file (chat-capable panes only). Not in the
+                                // screen view: the agent's own footer shows them there, and its Wrap button leaves no room ("Ge…").
                                 // A fallback pick, not an exact match: the chat may be another session in this folder.
                                 if (isChat && pane?.claude?.guessed == true)
                                     Text("guess", style = MaterialTheme.typography.labelMedium, color = Tone.NeedsYou, softWrap = false)
-                                if (isChat) modelLine(sessionModel.first, sessionModel.second)?.let {
+                                if (isChat && !showScreen) modelLine(sessionModel.first, sessionModel.second)?.let {
+                                    // 3 shares to the folder's 1: the folder is cut from its start and still reads (it got "gpt-6…")
                                     Text(it, style = MaterialTheme.typography.labelMedium, color = Tone.Text, maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(3f, fill = false))
                                 }
                                 Text(ref.server, style = MaterialTheme.typography.labelMedium, color = Tone.Muted, softWrap = false)
                                 pane?.let { Text(paneWhere(it), style = monoSmall, color = Tone.Muted, maxLines = 1, overflow = TextOverflow.StartEllipsis,
@@ -666,6 +748,41 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
                         }
                     },
                     actions = {
+                        // The Agent button: the harness's own model / rewind / resume menu, whatever the harness.
+                        val agentItems = pane?.claude?.harness?.let(::agentActions).orEmpty()
+                        // Offline a command would be queued and typed later, maybe into a menu that opened meanwhile.
+                        val agentOn = !gone && server?.status is ConnStatus.Connected
+                        if (agentItems.isNotEmpty()) Box {
+                            IconButton(onClick = { agentMenu = true }, enabled = agentOn) {
+                                Text(pane?.claude?.glyph?.trim() ?: "", fontSize = 20.sp, color = if (agentOn) Tone.Text else Tone.Muted,
+                                    modifier = Modifier.semantics { contentDescription = "Agent menu" })
+                            }
+                            if (!LocalLocked.current) DropdownMenu(expanded = agentMenu, onDismissRequest = { agentMenu = false }) {
+                                // Typed into an open menu, a command would land in it, and its Enter pick an option.
+                                // Typed after text in the input line (not the composer's), it would go out glued to it.
+                                val inputBusy = !screen?.input.isNullOrEmpty() && adopted == null
+                                if (menuUp) DropdownMenuItem(text = { Text(if (layoutUnknown) "Screen layout not recognised: check Screen" else "Close the menu on screen first", color = Tone.Muted) },
+                                    onClick = {}, enabled = false)
+                                else if (inputBusy) DropdownMenuItem(text = { Text("Empty ${pane?.claude?.agentName}'s input line first", color = Tone.Muted) },
+                                    onClick = {}, enabled = false)
+                                for (a in agentItems) DropdownMenuItem(
+                                    text = { Text(a.label) },
+                                    enabled = !menuUp && !inputBusy && !(a.idleOnly && state == "working"),
+                                    onClick = {
+                                        agentMenu = false
+                                        when (val s = a.send) {
+                                            // keys want an empty input line (Esc Esc does nothing with text there): text the composer took is emptied first
+                                            is SendAction.Keys -> { if (adopted != null) vm.paste(ref, "", replace = true); vm.keys(ref, *s.keys.toTypedArray()) }
+                                            // the composer's draft stays; a message it took from the input line is replaced there
+                                            is SendAction.Text -> vm.send(ref, s.text, replace = adopted != null, shownPrompt = shownPromptId(screen?.prompt))
+                                            else -> {}
+                                        }
+                                        if (state == "working") a.busyNote?.let { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() }
+                                        if (a.screen) showScreen = true
+                                    },
+                                )
+                            }
+                        }
                         if (isChat) TextButton(onClick = { showScreen = !showScreen }) { Text(if (showScreen) "Chat" else "Screen") }
                         if (!isChat || showScreen) TextButton(onClick = { wrap = !wrap }) { Text(if (wrap) "No wrap" else "Wrap") }
                         Box {
@@ -688,6 +805,7 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
             Column(Modifier.navigationBarsPadding().imePadding()) {
                 val st = server?.status
                 if (gone) Banner("This pane is gone: it was closed or killed. What shows is how it last looked; Send is off.")
+                if (exitArmed && isChat) Banner("^C again exits ${pane?.claude?.agentName}", color = Tone.NeedsYou)
                 pane?.claude?.shared?.takeIf { it.isNotEmpty() && !showScreen }?.let { others ->
                     val names = others.joinToString { id -> server?.panes?.firstOrNull { it.id == id }?.displayName?.let { "$it ($id)" } ?: id }
                     Banner("$names writes this same session too, so this chat shows whichever wrote last. /clear or exit the other one to separate them.",
@@ -698,7 +816,14 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
                 }
                 (st as? ConnStatus.Connected)?.hello?.outdatedNote()?.let { Banner(it, color = Tone.NeedsYou) }
                 error?.let { Banner("$it (tap to dismiss)", Modifier.clickable { vm.clearError() }) }
+                if (returned.isNotEmpty()) Banner("Not sent: “${returned.lineSequence().first().take(60)}” (tap to put it before your draft)",
+                    Modifier.clickable { draft = withReturned(); returned = "" })
+                if (layoutUnknown) Banner(LAYOUT_NOTE, color = Tone.NeedsYou)
                 attachNote?.let { Banner(it, Modifier.clickable { attachNote = null }) }
+                if (!live) inputNote(pane?.claude?.agentName ?: "The agent", if (draft.isEmpty()) heldInput else screen?.input, adopted, draft,
+                    hidden = isChat && !showScreen)?.let {
+                    Banner(it, Modifier.clickable(enabled = draft.isEmpty()) { heldInput?.let { t -> draft = t; adopted = t } }, color = Tone.NeedsYou)
+                }
                 uploadNotes[ref]?.let { Banner(it, Modifier.clickable { vm.clearUploadNote(ref) }) }
                 if (attachments.isNotEmpty()) AttachmentTray(attachments, onRemove = { vm.detach(ref, it) },
                     onRetry = { attachNote = null; vm.retryAttachment(ref, it) })
@@ -718,7 +843,15 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
                         if (liveClosed) Text("show live", style = MaterialTheme.typography.labelSmall, color = Tone.Muted)
                     }
                 }
-                screen?.prompt?.let { PromptCard(it, onPick = { o -> vm.keys(ref, *promptKeys(o).toTypedArray()) }) }
+                screen?.prompt?.let { p ->
+                    PromptCard(p, onPick = { option, apply, effort ->
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (tapCounts(picked, p, now - pickedAt)) {
+                            if (effort == null && !(option != null && isStep(p.options[option]))) { picked = p; pickedAt = now }
+                            vm.pick(ref, p, option, apply, effort)
+                        }
+                    })
+                }
                 // Long-press a button and slide it to move it; the order is saved when it's let go.
                 var order by remember(keyRow) { mutableStateOf(keyRow) }
                 var dragId by remember { mutableStateOf<String?>(null) }
@@ -773,7 +906,9 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
                             // Insert: the message box's text goes into the pane as typed text, with no Enter after,
                             // so it can be finished or edited there (a bracketed paste, like Send).
                             // Not in live mode: the message box (and its draft) is hidden there.
-                            "s:insert" -> KeyChip("Insert") { if (!live && !gone && draft.isNotEmpty()) { vm.paste(ref, draft); draft = "" } }
+                            "s:insert" -> KeyChip("Insert") { if (!live && !gone && draft.isNotEmpty()) {
+                                vm.paste(ref, draft, replace = adopted != null); draft = ""; adopted = null  // as Send does after a rewind
+                            } }
                             "s:ctrl" -> KeyChip("Ctrl", selected = ctrl) { ctrl = !ctrl }
                             "s:alt" -> KeyChip("Alt", selected = alt) { alt = !alt }
                             "s:shift" -> KeyChip("Shift", selected = shift) { shift = !shift }
@@ -837,23 +972,31 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
                     // is up: Enter there picks the highlighted option.
                     FilledIconButton(
                         onClick = {
+                            val replace = adopted != null  // the input line holds the message the composer took
+                            sentOver = adopted?.let { draft to it }
                             when (val a = sendAction(draft, live, ctrl, alt, attachments.isNotEmpty(), shift)) {
-                                is SendAction.Keys ->  // armed toggles go with the last key (Enter, or the last character)
+                                is SendAction.Keys -> {  // armed toggles go with the last key (Enter, or the last character)
                                     vm.keys(ref, *(a.keys.dropLast(1) + armedKeys(a.keys.last(), armed)).toTypedArray())
-                                is SendAction.PasteThen -> { vm.paste(ref, a.text); vm.keys(ref, *a.keys.toTypedArray()) }
+                                    if (live) {  // only Enter went: the hidden draft stays
+                                        ctrl = false; alt = false; shift = false; armed = emptyList()
+                                        return@FilledIconButton
+                                    }
+                                }
+                                is SendAction.PasteThen -> { vm.paste(ref, a.text, replace); vm.keys(ref, *a.keys.toTypedArray()) }
                                 // Refused (uploading, failed, not Claude, offline): tray and draft stay.
-                                is SendAction.WithImages -> vm.sendWithImages(ref, a.text)?.let {
+                                is SendAction.WithImages -> vm.sendWithImages(ref, a.text, replace, shownPromptId(screen?.prompt))?.let {
                                     attachNote = "$it (tap to hide)"
                                     return@FilledIconButton
                                 }
-                                is SendAction.Text -> vm.send(ref, a.text)
+                                is SendAction.Text -> vm.send(ref, a.text, replace, shownPromptId(screen?.prompt))
                             }
                             ctrl = false; alt = false; shift = false; armed = emptyList()
                             draft = ""
+                            adopted = null
                             attachNote = null  // why an earlier Send was refused: this one went
                         },
                         // Off for a gone pane: what it sent would vanish with the draft.
-                        enabled = !gone && sendEnabled(draft, live, ctrl, alt, promptShown = screen?.prompt != null, shift = shift || armed.isNotEmpty()),
+                        enabled = !gone && sendEnabled(draft, live, ctrl, alt, promptShown = menuUp, shift = shift || armed.isNotEmpty()),
                         modifier = Modifier.size(52.dp),
                     ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = if (draft.isEmpty() && attachments.isEmpty()) "Send Enter" else "Send") }
                 }
@@ -883,7 +1026,7 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
                 }
                 ScreenView(screen, wrap, scrollback, zoom = screenZoom, onZoom = vm::zoomScreen, onScroll = { up, n, wheel ->
                     if (wheel) vm.wheel(ref, up, n) else vm.keys(ref, *Array(n) { if (up) "PPage" else "NPage" })
-                }, fileLabels = fileLabels)
+                }, claude = pane?.claude?.harness == "claude", onKey = { vm.keys(ref, it) }, fileLabels = fileLabels)
             }
         }
     }
@@ -894,6 +1037,7 @@ private fun ScreenView(
     screen: Screen?, wrap: Boolean, scrollback: Scrollback,
     zoom: Float = 1f, onZoom: (Float) -> Unit = {},
     onScroll: (up: Boolean, count: Int, wheel: Boolean) -> Unit = { _, _, _ -> },
+    claude: Boolean = false, onKey: (String) -> Unit = {},
     /** An agent pane's file links by label (linkUnderlined); null: not an agent pane. */
     fileLabels: Map<String, String>? = null,
 ) {
@@ -953,7 +1097,15 @@ private fun ScreenView(
     // finger drag is sent to the program. With mouse reporting on (Claude), as wheel notches, one per
     // 1.5 text lines of drag; otherwise as PgUp/PgDn, one per 40% of the view's height.
     val wheel = screen?.mouse == true
-    val pageKey = rememberUpdatedState(if (screen?.alt == true) onScroll else null)
+    // It doesn't tell us it is scrolled up, except Claude, on its screen: else ↓ counts the steps sent up.
+    var above by remember(screen.alt) { mutableIntStateOf(0) }
+    val scrolledUp = remember(screen.text, screen.alt, claude, above) {
+        screen.alt && if (claude) claudeScrolledUp(screen.text) else above > 0
+    }
+    val pageKey = rememberUpdatedState(if (screen.alt) { up: Boolean, n: Int, w: Boolean ->
+        above = (above + if (up) n else -n).coerceAtLeast(0)
+        onScroll(up, n, w)
+    } else null)
     val pageStep = remember { mutableFloatStateOf(Float.MAX_VALUE) }
     // Read through State: the remembered connection below would otherwise keep the step of the first zoom.
     val wheelStep = rememberUpdatedState(with(LocalDensity.current) { (13 * zoom).sp.toPx() * 1.5f })
@@ -994,14 +1146,27 @@ private fun ScreenView(
                 }
             }
         }
-        if (!follow || (!wrap && sideways)) SmallFloatingActionButton(
+        if (!follow || (!wrap && sideways) || scrolledUp) ToBottomButton(Modifier.align(Alignment.BottomEnd)) {
             // Scrolls now: on an idle pane no new output would ever bring the view down.
-            onClick = { follow = true; scope.launch { v.scrollTo(v.maxValue); h.scrollTo(0); follow = true } },
-            containerColor = Tone.Raised, contentColor = Tone.Text,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
-        ) { Text("↓", fontSize = 18.sp) }
+            follow = true
+            scope.launch { v.scrollTo(v.maxValue); h.scrollTo(0); follow = true }
+            if (scrolledUp && claude) onKey("C-End")
+            else if (scrolledUp) {
+                // Some more than went up: output since then has moved the bottom further down.
+                var n = above + if (wheel) 50 else 2
+                while (n > 0) { onScroll(false, minOf(n, 50), wheel); n -= 50 }
+                above = 0
+            }
+        }
     }
 }
+
+/** ↓ in the lower right corner of a view that isn't at its bottom. */
+@Composable
+private fun ToBottomButton(modifier: Modifier, onClick: () -> Unit) = SmallFloatingActionButton(
+    onClick = onClick, containerColor = Tone.Raised, contentColor = Tone.Text,
+    modifier = modifier.padding(12.dp).semantics { contentDescription = "Scroll to the bottom" },
+) { Text("↓", fontSize = 18.sp) }
 
 @Composable
 private fun ChatView(
@@ -1043,6 +1208,8 @@ private fun ChatView(
     val keys = remember(messages) { msgKeys(messages) }
     // Pinch scales the chat's text (sp sizes) through the density's font scale.
     val d = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    Box(Modifier.fillMaxSize()) {
     CompositionLocalProvider(LocalDensity provides Density(d.density, d.fontScale * zoom)) {
     LazyColumn(
         Modifier.fillMaxSize().pinchZoom(onZoom),
@@ -1063,6 +1230,8 @@ private fun ChatView(
         itemsIndexed(messages.asReversed(), key = { i, _ -> keys[keys.size - 1 - i] }) { _, m -> MessageItem(m) }
         if (hasMore) item { TextButton(onClick = onOlder, modifier = Modifier.fillMaxWidth()) { Text("Load older") } }
     }
+    }
+    if (!follow) ToBottomButton(Modifier.align(Alignment.BottomEnd)) { follow = true; scope.launch { listState.scrollToItem(0) } }
     }
 }
 
@@ -1149,7 +1318,11 @@ private fun MessageItem(m: Msg) {
         m.role == "user" -> Column(Modifier.fillMaxWidth().padding(start = 48.dp), horizontalAlignment = Alignment.End) {
             Bubble(m.text ?: "", Tone.Mine, Tone.Text, alpha, m.images)
         }
-        else -> MarkdownBubble(m.text ?: "", alpha)
+        // A reply, with a copy button under it at the left: copies the reply's markdown source.
+        else -> Column {
+            MarkdownBubble(m.text ?: "", alpha)
+            if (!m.text.isNullOrBlank()) CopyButton(codexDirectives(m.text), Modifier.padding(top = 2.dp))
+        }
     }
 }
 
@@ -1172,6 +1345,7 @@ private fun MdTable(content: String, node: ASTNode, style: TextStyle) {
         node.children.filter { it.type == GFMElementTypes.HEADER || it.type == GFMElementTypes.ROW }
             .map { r -> r.children.filter { it.type == GFMTokenTypes.CELL } }
     }
+    if (rows.any { it.size > TABLE_COLUMNS_MAX }) return MarkdownCodeBox(node.getTextInNode(content).toString(), LocalMarkdownTypography.current.code)
     val header = remember(style) { style.copy(fontWeight = FontWeight.Bold) }
     val settings = annotatorSettings()
     val measurer = rememberTextMeasurer()
@@ -1227,11 +1401,18 @@ private fun MarkdownBubble(text: String, alpha: Float) {
     val fg = Tone.Text.copy(alpha = alpha)
     val t = MaterialTheme.typography
     // LaTeX math as Unicode text, as the agent's own screen shows it; Codex's file citations as links.
-    val content = remember(text) { mathToUnicode(codexCitations(text)) }
+    fun convert() = mathToUnicode(linkFileRefs(codexCitations(codexDirectives(text))))
+    val short = text.length < MARKDOWN_ASYNC
+    val content = if (short) remember(text) { convert() } else {
+        val done by produceState<String?>(null, text) { value = withContext(Dispatchers.Default) { convert() } }
+        done ?: return Text("Formatting a long text…", style = t.labelMedium, color = Tone.Muted)
+    }
     Box(Modifier.fillMaxWidth().padding(horizontal = 2.dp)) {
         SelectionContainer {
             Markdown(
-                content = content,
+                // Parsed before the first draw: parsed in the background, a reply is blank (and 0 high) until
+                // then, so rows jumped while scrolling and a long screenshot caught it empty. Long text still is.
+                markdownState = rememberMarkdownState(content, immediate = short),
                 colors = markdownColor(text = fg),
                 // Chat-sized headings; the library defaults to display sizes.
                 typography = markdownTypography(
@@ -1286,11 +1467,13 @@ private fun SnippetChip(vm: Hub, draft: String, onPick: (String) -> Unit) {
 /**
  * A menu the pane is showing (Claude's permission dialog, a pi selector). A Claude option sends its
  * digit; a pi option has no number and sends its `keys` (arrows from the highlighted item, Enter).
+ * [onPick] gets one of: an index into the options, an index into `apply`, or "Left" / "Right" for the effort.
  */
 @Composable
-private fun PromptCard(p: Prompt, onPick: (PromptOption) -> Unit) {
+private fun PromptCard(p: Prompt, onPick: (option: Int?, apply: Int?, effort: String?) -> Unit) {
+    val picker = p.apply.isNotEmpty()
     // While the keyboard is up, one row (question + numbered buttons) so messages stay visible.
-    if (WindowInsets.ime.getBottom(LocalDensity.current) > 0) {
+    if (!picker && WindowInsets.ime.getBottom(LocalDensity.current) > 0) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1299,9 +1482,9 @@ private fun PromptCard(p: Prompt, onPick: (PromptOption) -> Unit) {
             Text(p.question.ifBlank { "Choose:" }, style = MaterialTheme.typography.labelLarge,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             p.options.forEachIndexed { i, o ->
-                OutlinedButton(onClick = { onPick(o) }, contentPadding = PaddingValues(horizontal = 10.dp),
+                OutlinedButton(onClick = { onPick(i, null, null) }, contentPadding = PaddingValues(horizontal = 10.dp),
                     border = BorderStroke(1.dp, if (o.selected) Tone.NeedsYou else Tone.Line)) {
-                    Text(o.key.ifEmpty { "${i + 1}" }, fontFamily = PlexMono)
+                    Text(shortLabel(p.options, i), fontFamily = PlexMono)
                 }
             }
         }
@@ -1309,17 +1492,18 @@ private fun PromptCard(p: Prompt, onPick: (PromptOption) -> Unit) {
     }
     // Capped and scrollable, so a long menu never covers the whole thread. A new menu starts at its
     // top (its question); moving the highlight in the same one keeps the place.
-    val maxH = (LocalConfiguration.current.screenHeightDp * 0.33f).dp
+    // A picker's rows are one line each, and fit without scrolling.
+    val maxH = (LocalConfiguration.current.screenHeightDp * if (picker) 0.45f else 0.33f).dp
     val scroll = remember(p.question, p.options.map { it.label }) { ScrollState(0) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).clip(RoundedCornerShape(14.dp)).background(Tone.Raised)
+        .border(1.dp, Tone.NeedsYou.copy(alpha = 0.5f), RoundedCornerShape(14.dp))) {
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).heightIn(max = maxH)
-            .clip(RoundedCornerShape(14.dp)).background(Tone.Raised)
-            .border(1.dp, Tone.NeedsYou.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
-            .verticalScroll(scroll).padding(12.dp),
+        Modifier.fillMaxWidth().heightIn(max = maxH).verticalScroll(scroll).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (p.question.isNotBlank()) Text(p.question, style = MaterialTheme.typography.titleSmall, color = Tone.Text)
-        if (p.detail.isNotBlank()) Text(p.detail, style = monoSmall, maxLines = 3, overflow = TextOverflow.Ellipsis, color = Tone.Muted)
+        // Whole: a confirmation's detail ends with what it does ("The code will be restored…", a ⚠ warning); the card scrolls.
+        if (p.detail.isNotBlank() && !picker) Text(p.detail, style = monoSmall, color = Tone.Muted)
         // The highlighted option's preview; it changes as ↑/↓ move the highlight on the pane.
         p.preview?.takeIf { it.isNotBlank() }?.let {
             if (p.previewMarkdown) {
@@ -1332,26 +1516,47 @@ private fun PromptCard(p: Prompt, onPick: (PromptOption) -> Unit) {
             }
         }
         Spacer(Modifier.size(2.dp))
-        for (o in p.options) {
+        p.options.forEachIndexed { i, o ->
             // The highlighted option (Claude's ❯, pi's →) is what Enter would pick.
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
                     .background(if (o.selected) Tone.NeedsYou.copy(alpha = 0.12f) else Tone.Panel)
-                    .clickable { onPick(o) }.padding(horizontal = 12.dp, vertical = 10.dp),
+                    .clickable(enabled = !(picker && o.selected)) { onPick(i, null, null) }.padding(horizontal = 12.dp, vertical = if (picker) 7.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (o.key.isNotEmpty()) {
+                if (o.key.isNotEmpty() && !picker) {
                     Text(o.key, fontFamily = PlexMono, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = Tone.NeedsYou)
                     Spacer(Modifier.size(10.dp))
                 }
                 Column {
-                    Text(o.label, style = MaterialTheme.typography.bodyMedium, color = Tone.Text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(o.label, style = MaterialTheme.typography.bodyMedium, color = Tone.Text, maxLines = if (picker) 1 else 2, overflow = TextOverflow.Ellipsis)
                     o.description?.takeIf { it.isNotBlank() }?.let {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = Tone.Muted, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
         }
+    }
+    // Claude's /model: tapping a model only highlights it. Its effort and what ends the menu stay in view
+    // below the list.
+    if (picker) Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        p.effort?.let { level ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Effort", style = MaterialTheme.typography.bodyMedium, color = Tone.Muted, modifier = Modifier.weight(1f))
+                for ((sign, name, key) in listOf(Triple("−", "Less effort", "Left"), Triple("+", "More effort", "Right"))) {
+                    if (key == "Right") Text(level, style = MaterialTheme.typography.titleSmall, color = Tone.Text,
+                        textAlign = TextAlign.Center, modifier = Modifier.widthIn(min = 76.dp))
+                    OutlinedButton(onClick = { onPick(null, null, key) },
+                        contentPadding = PaddingValues(0.dp), border = BorderStroke(1.dp, Tone.Line),
+                        modifier = Modifier.size(width = 56.dp, height = 40.dp).semantics { contentDescription = name }) { Text(sign, fontSize = 18.sp) }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            p.apply.forEachIndexed { i, o -> OutlinedButton(onClick = { onPick(null, i, null) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 8.dp),
+                border = BorderStroke(1.dp, if (o.selected) Tone.NeedsYou else Tone.Line)) { Text(o.label, maxLines = 1) } }
+        }
+    }
     }
 }
 
@@ -1470,7 +1675,7 @@ private fun FullImage(bmp: ImageBitmap, description: String, onClose: () -> Unit
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FileViewer(f: FileShown, onClose: () -> Unit, onLink: (target: String, base: String) -> Unit) {
+private fun FileViewer(f: FileShown, onClose: () -> Unit, onLink: (target: String, base: String) -> Unit, onDownload: (String) -> Unit) {
     f.image?.let { return FullImage(it, f.path.substringAfterLast('/'), onClose) }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val ctx = LocalContext.current
@@ -1488,13 +1693,45 @@ private fun FileViewer(f: FileShown, onClose: () -> Unit, onLink: (target: Strin
                     Text(f.path, style = monoSmall, color = Tone.Muted, maxLines = 1, overflow = TextOverflow.StartEllipsis)
                 }
                 f.text?.let { CopyButton(it) }
+                if (f.kind.isNotEmpty()) TextButton(onClick = { onDownload(f.path) }) { Text("Download") }
             }
             val text = f.text
             when {
                 text == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp, color = Tone.Muted)
                 }
-                f.kind == "markdown" -> {
+                // A web page (a Codex visualization): rendered, scripts on, no access to the phone's files.
+                isHtmlPath(f.path) -> {
+                    val browser = LocalUriHandler.current
+                    val host = "f${f.path.hashCode().toUInt()}.tmuxdroid.invalid"  // an origin per file, so pages don't share storage or cookies
+                    var stopped by remember { mutableStateOf(false) }
+                    if (stopped) Text("This page crashed or ran out of memory. Download it to open it elsewhere.",
+                        style = MaterialTheme.typography.bodyMedium, color = Tone.Muted, modifier = Modifier.padding(16.dp))
+                    else androidx.compose.ui.viewinterop.AndroidView(modifier = Modifier.fillMaxSize(), onRelease = { it.destroy() }, factory = { c ->
+                        android.webkit.WebView(c).apply {
+                            settings.javaScriptEnabled = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            webViewClient = object : android.webkit.WebViewClient() {
+                                // A tapped web link goes to the browser; a page can't send you there by itself.
+                                override fun shouldOverrideUrlLoading(view: android.webkit.WebView, request: android.webkit.WebResourceRequest): Boolean {
+                                    val url = request.url.toString()
+                                    if (!request.isForMainFrame || !isWebUrl(url) || request.url.host == host) return false
+                                    if (request.hasGesture()) browser.openUri(url)
+                                    return true
+                                }
+                                // Unhandled, a page that uses up its renderer's memory takes the app down with it.
+                                override fun onRenderProcessGone(view: android.webkit.WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                                    stopped = true
+                                    return true
+                                }
+                            }
+                            loadDataWithBaseURL("https://$host/", text, "text/html", "utf-8", null)
+                        }
+                    })
+                }
+                // Markdown is converted and laid out whole on the main thread: a big file reads as text
+                f.kind == "markdown" && text.length <= MARKDOWN_VIEW_MAX -> {
                     val outer = LocalUriHandler.current
                     val dir = f.path.substringBeforeLast('/', "").ifEmpty { "/" }
                     val links = remember(outer, dir) { object : UriHandler {
@@ -1825,8 +2062,8 @@ private fun IconChip(icon: ImageVector, description: String, onClick: () -> Unit
 }
 
 /**
- * Pick the tmux session [server]'s inbox shows: its sessions (windows, attached), or a new one. "Not now"
- * shows every session's panes until the next start asks again.
+ * Pick the tmux session [server]'s inbox shows: its sessions (windows, attached), or a new one. "Don't ask
+ * again" shows every session's panes from now on; a tap outside, until the next connection asks again.
  */
 @Composable
 private fun SessionPicker(vm: Hub, server: String) {
@@ -1873,7 +2110,10 @@ private fun SessionPicker(vm: Hub, server: String) {
             }
         },
         confirmButton = {},
-        dismissButton = { TextButton(onClick = { vm.skipSessionPick(server) }) { Text("Not now") } },
+        dismissButton = {
+            val auto = remember(server) { vm.askedByApp(server) }
+            TextButton(onClick = { vm.skipSessionPick(server, forGood = auto) }) { Text(if (auto) "Don't ask again" else "Cancel") }
+        },
     )
 }
 
@@ -2147,7 +2387,7 @@ fun SettingsScreen(vm: Hub, onBack: () -> Unit) {
                 val what = unreadable.map { if (it == "hostkeys") "host-key pins" else if (it == "servers") "server list" else it }
                 Text("The saved ${what.joinToString(" and ")} couldn't be decrypted (damaged, or its key is gone), so the app started without " +
                     (if (what.size == 1) "it" else "them") + "." +
-                    (if ("hostkeys" in unreadable) " Every server's host key is pinned again at its next connection: check the fingerprints." else ""),
+                    (if ("hostkeys" in unreadable) " Servers are refused until you tap Forget host key on their card: check the fingerprint pinned after that." else ""),
                     style = MaterialTheme.typography.bodySmall, color = Tone.Danger,
                     modifier = Modifier.fillMaxWidth().background(Tone.Danger.copy(alpha = 0.08f), RoundedCornerShape(10.dp)).padding(12.dp))
             }

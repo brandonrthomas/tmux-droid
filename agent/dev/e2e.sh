@@ -6,7 +6,7 @@
 #                  and ~/.local/bin/tdroid-agent swapped for a shim that uses them
 #                  (TDROID_E2E_KEEP_LINK=1: the link stays; only a key forced to run the shim reaches the
 #                  test server, e.g. the emulator's: command="<dir>/tdroid-agent serve" in authorized_keys)
-#   e2e.sh down    restore the real agent symlink, stop shim agents, remove the test server
+#   e2e.sh down    put the real agent (link or copy) back, stop shim agents, remove the test server
 #   e2e.sh status
 #
 # While "up", the app on the phone sees ONLY the test panes. Agents already connected keep the
@@ -16,6 +16,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 AGENT="$REPO/agent/tdroid_agent.py"
 LINK="$HOME/.local/bin/tdroid-agent"
+SAVED="$LINK.e2e-saved"  # what $LINK was before `up`: a symlink or an installed copy
 DIR="${TDROID_E2E_DIR:-/tmp/tdroid-e2e-$USER}"
 SOCK=tdroid-e2e
 T="$DIR/claude/projects/-e2e/e2e-session.jsonl"
@@ -62,8 +63,23 @@ EOF
 }
 
 up() {
+  # $DIR gets deleted: refuse a folder that has no shim of ours in it.
+  if [ -e "$DIR" ] && ! grep -qs '^# e2e shim' "$DIR/tdroid-agent"; then
+    echo "$DIR exists and isn't from e2e.sh: remove it or set another TDROID_E2E_DIR" >&2; exit 1
+  fi
   tm kill-server 2>/dev/null || true
   rm -rf "$DIR"
+  mkdir -p "$DIR"
+  # The shim comes first: it marks the folder as ours, also if a later step fails.
+  cat > "$DIR/tdroid-agent" <<EOF
+#!/bin/sh
+# e2e shim: the real agent, pointed at the private tmux server and the fake ~/.claude
+export TDROID_TMUX_SOCKET=$SOCK
+export TDROID_CLAUDE_DIR=$DIR/claude
+export TDROID_STATE_DIR=$DIR/state
+exec $AGENT "\$@"
+EOF
+  chmod +x "$DIR/tdroid-agent"
   mkdir -p "$DIR/claude/clatter/registry" "$DIR/claude/projects/-e2e" "$DIR/state"
   seed_transcript
 
@@ -82,30 +98,27 @@ up() {
   printf '{"sessionId":"e2e-session","pid":%s,"machine":"%s","cwd":"%s","mode":"auto","started":"%s"}\n' \
     "$cpid" "$(hostname)" "$REPO" "$(date -Iseconds)" > "$DIR/claude/clatter/registry/e2e-session.json"
 
-  cat > "$DIR/tdroid-agent" <<EOF
-#!/bin/sh
-# e2e shim: the real agent, pointed at the private tmux server and the fake ~/.claude
-export TDROID_TMUX_SOCKET=$SOCK
-export TDROID_CLAUDE_DIR=$DIR/claude
-export TDROID_STATE_DIR=$DIR/state
-exec $AGENT "\$@"
-EOF
-  chmod +x "$DIR/tdroid-agent"
   if [ -n "${TDROID_E2E_KEEP_LINK:-}" ]; then
     echo "e2e up: shim at $DIR/tdroid-agent; $LINK unchanged (real panes for every other device)"
     return
   fi
-  ln -sfn "$DIR/tdroid-agent" "$LINK"
+  if [ "$(readlink "$LINK")" != "$DIR/tdroid-agent" ]; then  # else still swapped by an earlier `up`
+    if [ -e "$SAVED" ] || [ -L "$SAVED" ]; then
+      echo "$SAVED is left from an earlier up: move it back to $LINK, or delete it" >&2; exit 1
+    fi
+    if [ -e "$LINK" ] || [ -L "$LINK" ]; then mv -T "$LINK" "$SAVED"; fi
+    ln -s "$DIR/tdroid-agent" "$LINK"
+  fi
   stop_agents real
   echo "e2e up: $LINK -> shim; the app will reconnect to the test server"
 }
 
 down() {
-  # Only undo what `up` did: it points the link at the shim unless TDROID_E2E_KEEP_LINK=1. Relinking
-  # unconditionally would point the owner's helper at whichever checkout runs this (a worktree's copy).
+  # Only undo what `up` did: it points the link at the shim unless TDROID_E2E_KEEP_LINK=1. Linking
+  # to $AGENT would point the owner's helper at whichever checkout runs this (a worktree's copy).
   if [ "$(readlink "$LINK")" = "$DIR/tdroid-agent" ]; then
-    ln -sfn "$AGENT" "$LINK"
-    echo "e2e down: $LINK -> $AGENT"
+    if [ -e "$SAVED" ] || [ -L "$SAVED" ]; then mv -fT "$SAVED" "$LINK"; else rm -f "$LINK"; fi
+    echo "e2e down: $LINK restored"
   else
     echo "e2e down: $LINK unchanged ($(readlink "$LINK"))"
   fi

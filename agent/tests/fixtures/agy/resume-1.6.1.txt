@@ -1,0 +1,23 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────
+   aaa    aaaaa   (aaa aa aaaaa)
+
+  aaaaaaaaaaaaa
+  Type to search conversations...  (type title:<query> to filter by title)
+> [CURRENT] Single word reply                                                 11 steps        5m ago
+  aaaaaa                                                          aaaaaa     000 aaaaa       00a aaa
+  aaaa-aaaaaaaa-aaa                                                 aaaa     000 aaaaa       00a aaa
+  aaaaaaaa aaaaaa.aa aaa aaaaaaa aaaaaaaaaa              aaa-aaaaa-aaaa…       0 aaaaa       00a aaa
+  aaaaaaaa aaaaaa.aa aaa aaaaaaa aaaaaaaaaa              aaa-aaaaa-aaaa…       0 aaaaa       00a aaa
+  aaaaaaa aaaaa aaa aaaaaaaaaa                           aaa-aaaaa-aaaa…       0 aaaaa       00a aaa
+  aaaaaaaaaa a. aaaaa aa a aaaaaaaaaaaa aaaaaaa. aaa aaa…           aaaa     000 aaaaa        0a aaa
+  aaaaa-aaaaaaa                                                   aaaaaa     000 aaaaa        0a aaa
+  aaaaaaaaaa a.                                                     aaaa     000 aaaaa        0a aaa
+  aaaaaaaaaa a.                                                     aaaa     000 aaaaa        0a aaa
+  [1-10 of 65 items]
+
+Keyboard: ↑/↓ Navigate  ←/→ aaaa  aaaa+a aaaaaaa aaaa  aaaaa aaaaaa  a0 aaaaaa  a0 aaaaaa
+  aaa aaaaaa aaa  aaa aa aaaa / aaaaa aaaaaa
+
+                                                                         auto · Gemini Neon · medium

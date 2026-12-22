@@ -347,10 +347,10 @@ class HelperVersionTest {
     }
 
     @Test fun `outdated helpers get a note, current ones none`() {
-        assertEquals("helper 0.1.0 is out of date; update it to 0.2.0 (see docs)", Hello(version = "0.1.0").outdatedNote())
-        assertEquals("helper ? is out of date; update it to 0.2.0 (see docs)", Hello(version = "").outdatedNote())
-        assertNull(Hello(version = "0.2.0").outdatedNote())
-        assertNull(Hello(version = "0.3.1").outdatedNote())
+        assertEquals("helper 0.1.0 is out of date; update it to $MIN_HELPER_VERSION (see docs)", Hello(version = "0.1.0").outdatedNote())
+        assertEquals("helper ? is out of date; update it to $MIN_HELPER_VERSION (see docs)", Hello(version = "").outdatedNote())
+        assertNull(Hello(version = MIN_HELPER_VERSION).outdatedNote())
+        assertNull(Hello(version = "0.4.1").outdatedNote())
     }
 
     @Test fun `hello decodes ops, and defaults them for old helpers`() {
@@ -654,11 +654,45 @@ class WebUrlTest {
     @Test fun `file links are paths and file URIs, with or without a line`() {
         for (t in listOf("STRONGER.md", "./audits/report.md", "../x/y.lean", "/home/u/a.txt", "~/n.log", "file:///a/b%20c.md",
                 "FILE:/x", "notes.md:12", "src/a.py:12:5", "a.py#L3", "Makefile", "<My File.md>", " bundle.zip ",
-                "vscode://file/home/u/a.py:12:5", "cursor://file/x.md", "audits/notes.txt#L3"))
+                "vscode://file/home/u/a.py:12:5", "cursor://file/x.md", "audits/notes.txt#L3", "sandbox:/w/audits/pack.zip"))
             assertTrue(t, isFileLink(t))
         for (t in listOf("https://example.com/a.md", "http://x", "mailto:a@b.c", "intent://scan#Intent;end",
                 "javascript:alert(1)", "#section", "", "  ", "vscode://settings/x"))
             assertFalse(t, isFileLink(t))
+    }
+
+    @Test fun `a visible input line means no menu`() {
+        assertTrue(menuUp(true, "idle", ""))
+        assertTrue(menuUp(false, "waiting", null))  // a dialog with no card
+        assertFalse(menuUp(false, "waiting", ""))  // idle Claude flagged by its idle hook: Send stays on
+        assertFalse(menuUp(false, "idle", null))
+    }
+
+    @Test fun `sizes read as bytes, KB or MB`() {
+        assertEquals(listOf("980 bytes", "14 KB", "2.0 MB"), listOf(980L, 14_000L, 2_057_658L).map { sizeText(it) })
+    }
+
+    @Test fun `file references in code spans and bare file URIs become links`() {
+        assertEquals("See [`docs/notes.md`](<docs/notes.md>) and [`src/a.py:12`](<src/a.py:12>).",
+            linkFileRefs("See `docs/notes.md` and `src/a.py:12`."))
+        assertEquals("[`STRONGER.md`](<STRONGER.md>), [`~/w/x`](<~/w/x>), [`/tmp/out/`](</tmp/out/>)",
+            linkFileRefs("`STRONGER.md`, `~/w/x`, `/tmp/out/`"))
+        assertEquals("`tdroid_agent.py` and [`agent/tdroid_agent.py`](<agent/tdroid_agent.py>)",
+            linkFileRefs("`tdroid_agent.py` and `agent/tdroid_agent.py`"))  // a bare source name is a mention
+        for (code in listOf("git status", "origin/main", "foo()", "v1.2", "x = 1", "e.g.", "a.b.c", "/", "--force"))
+            assertEquals(code, "`$code`", linkFileRefs("`$code`"))
+        assertEquals("log at [run 1.log](file:///w/p/run%201.log).", linkFileRefs("log at file:///w/p/run%201.log."))
+        val kept = "[`a.md`](a.md) ![x](pic.png) [f](file:///a.md)\n```\n`b.md` file:///c.md\n```\n"
+        assertEquals(kept, linkFileRefs(kept))
+    }
+
+    @Test fun `Codex directives - a visualization links its page, references go`() {
+        val vis = "Try it.\n\uE200visualize\uE202{\"path\":\"/w/proj/work/loops.html\",\"mode\":\"wide\"}\uE201\nThe weights"
+        assertEquals("Try it.\n\n\n[Visualization: loops.html](</w/proj/work/loops.html>)\n\n\nThe weights", codexDirectives(vis))
+        assertEquals("As shown. Next", codexDirectives("As shown.\uE200cite\uE202turn0search3\uE201 Next"))
+        assertEquals("x", codexDirectives("x\uE200genui\uE202{\"citation\":{\"a\":1}}\uE201"))
+        assertEquals("plain \$5", codexDirectives("plain \$5"))
+        assertTrue(isHtmlPath("/a/b.HTML")); assertFalse(isHtmlPath("/a/b.md"))
     }
 
     @Test fun `Codex citations become file links`() {
@@ -680,6 +714,66 @@ class WebUrlTest {
         }
         assertEquals(listOf("Full audit report" to "audits/report.md", "Bundle" to "<my bundle.zip>",
             "audits/notes.txt:3" to "audits/notes.txt:3", "x.io/a" to "https://x.io"), links)
+    }
+
+    @Test fun agentMenuPerHarness() {
+        val labels = listOf("Model & effort", "Rewind", "Resume")
+        val claude = agentActions("claude")
+        assertEquals(labels, claude.map { it.label })
+        assertEquals(listOf("/model", "/rewind", "/resume").map { SendAction.Text(it) }, claude.map { it.send })
+        assertTrue(claude.none { it.screen || it.idleOnly })  // each opens a menu with a card, busy or not
+        // agy's /rewind restores the workspace files too, unasked (1.6.1): Esc Esc, its chat-only picker (a card)
+        val agy = agentActions("agy")
+        assertEquals(labels, agy.map { it.label })
+        assertEquals(listOf(SendAction.Text("/model"), SendAction.Keys(listOf("Escape", "Escape")), SendAction.Text("/resume")),
+            agy.map { it.send })
+        assertEquals(listOf(false, true, false), agy.map { it.idleOnly })  // its first Esc would stop a turn
+        assertTrue(agy.none { it.screen })
+        // Claude queues /rewind while it works: say when the list will come
+        assertEquals(listOf(null, "Claude will show the rewind list when this turn ends", null), agentActions("claude").map { it.busyNote })
+        assertTrue(agentActions("agy").all { it.busyNote == null })
+        val codex = agentActions("codex")
+        assertEquals(labels, codex.map { it.label })
+        assertEquals(SendAction.Text("/model"), codex[0].send)
+        // no /rewind: Esc Esc (never ←, which opens Codex's agents list); its first Esc would stop a turn
+        assertEquals(SendAction.Keys(listOf("Escape", "Escape")), codex[1].send)
+        assertTrue(codex[1].screen && codex[1].idleOnly)
+        assertEquals(AgentAction("Resume", SendAction.Text("/resume")), codex[2])  // its picker has a card (0.179)
+        assertTrue(agentActions("pi").isEmpty() && agentActions("bash").isEmpty())
+    }
+
+    @Test fun inputLineAfterRewind() {
+        val old = "Reply with only the word BRAVO and nothing else."
+        // a menu up (the rewind's), then the input line holding your old message: an empty composer takes it
+        var armed = inputArmed(false, promptUp = true, input = null)
+        assertTrue(armed)
+        armed = inputArmed(armed, promptUp = false, input = null)  // "Summarizing…": no input box yet
+        assertTrue(armed)
+        assertEquals(old, inputToAdopt("", live = false, input = old, armed = armed))
+        assertFalse(inputArmed(armed, promptUp = false, input = old))  // once
+        assertNull(inputToAdopt("", false, old, armed = false))  // typed there (or ↑ in Claude): left alone
+        assertNull(inputToAdopt("my draft", false, old, armed = true))  // a draft is never overwritten
+        assertNull(inputToAdopt("", live = true, input = old, armed = true))
+        assertNull(inputToAdopt("", false, "", armed = true))
+        // Send pastes after text it didn't take: said over the composer, not otherwise
+        assertEquals("Claude's input line already holds “$old”: Send adds to it", inputNote("Claude", old, null, "ECHO", hidden = false))
+        assertNull(inputNote("Claude", old, adopted = old, draft = "edited", hidden = true))  // taken: Send replaces it
+        assertNull(inputNote("Claude", old, null, "", hidden = false))  // the screen view shows the line itself
+        assertEquals("In Claude's input line, not sent: “$old” (tap to edit it here)", inputNote("Claude", old, null, "", hidden = true))
+        assertNull(inputNote("Claude", "", null, "", hidden = true))
+        assertNull(inputNote("Claude", "", null, "ECHO", hidden = true))
+        assertNull(inputNote("Claude", null, null, "ECHO", hidden = true))
+    }
+
+    @Test fun `exit hint and Claude's scrolled-up marker`() {
+        val box = "─".repeat(20) + "\n❯ \n" + "─".repeat(20) + "\n"
+        assertTrue(exitHint("done\n$box  \u001b[2mctrl+c again to exit\u001b[0m\n\n"))
+        for (t in listOf("Press Ctrl-C again to exit", "ctrl + c again to quit", "^C again to exit")) assertTrue(t, exitHint(box + t))
+        // said in the conversation, not in the bottom rows
+        assertFalse(exitHint("Claude says ctrl+c again to exit\n\nok\n$box  auto mode on\n  ? for shortcuts"))
+        assertTrue(claudeScrolledUp("  text    1 new message \u001b[1m(ctrl+end)\u001b[0m ↓"))
+        assertTrue(claudeScrolledUp("Jump to bottom (ctrl+end) ↓ ."))
+        assertFalse(claudeScrolledUp("press ctrl+end to go down"))
     }
 
     @Test fun shiftAndToggles() {
@@ -852,4 +946,82 @@ class MathTest {
         assertEquals("Here a_q * [b] |c| < d ∼ e and a^*b^* end.", shown.text)
         assertTrue(shown.spanStyles.isEmpty())
     }
+}
+
+class MenuTapTest {
+    private fun menu(id: String, vararg labels: String, sel: Int = 0) =
+        Prompt("Run it?", options = labels.mapIndexed { i, l -> PromptOption("${i + 1}", l, selected = i == sel) }, id = id)
+
+    @Test fun `a double tap answers one menu`() {
+        val a = menu("a", "Yes", "No")
+        val b = menu("b", "Yes", "No")
+        assertTrue(tapCounts(null, a, 1_000_000))
+        assertFalse(tapCounts(a, a, 1000))  // slow link: the answered menu still shows
+        assertFalse(tapCounts(a, menu("a", "Yes", "No", sel = 1), 1000))  // only its highlight moved
+        assertFalse(tapCounts(a, b, 200))  // the next menu came up under the finger
+        assertFalse(tapCounts(null, b, 200))
+        assertTrue(tapCounts(a, b, 500))
+        assertTrue(tapCounts(null, a, 500))  // the pick failed
+        assertTrue(tapCounts(a, a, 3000))  // never dead for good
+    }
+
+    @Test fun `in a picker a moved highlight is a change`() {
+        val p = menu("m", "Opus", "Sonnet").copy(apply = listOf(PromptOption("s", "This session only", keys = listOf("s"))))
+        assertFalse(tapCounts(p, p, 1000))
+        assertTrue(tapCounts(p, p.copy(options = p.options.map { it.copy(selected = !it.selected) }), 500))
+    }
+
+    @Test fun `effort and highlight steps repeat, answers don't`() {
+        assertTrue(isStep(PromptOption("→", "More effort", keys = listOf("Right"))))
+        assertTrue(isStep(PromptOption("h", "Earlier message", keys = listOf("h"))))
+        for (o in listOf(PromptOption("1", "Yes"), PromptOption("", "x", keys = listOf("Down", "Enter")), PromptOption("Esc", "Close", keys = listOf("Escape"))))
+            assertFalse(o.label, isStep(o))
+    }
+
+    @Test fun `send names the menu shown, unless an older helper gave it no id`() {
+        assertEquals("", shownPromptId(null))
+        assertEquals("a", shownPromptId(menu("a", "Yes")))
+        assertNull(shownPromptId(menu("", "Yes")))
+    }
+
+    @Test fun `one-row card labels never repeat a number`() {
+        fun labels(vararg o: PromptOption) = o.indices.map { shortLabel(o.toList(), it) }
+        assertEquals(listOf("9", "10", "11"), labels(PromptOption("9", "a"), PromptOption("10", "b"), PromptOption("11", "c")))
+        assertEquals(listOf("1", "2", "Esc"), labels(PromptOption("", "a"), PromptOption("", "b"), PromptOption("Esc", "Close")))
+        assertEquals(listOf("Other", "1", "2"), labels(PromptOption("", "Other"), PromptOption("1", "a"), PromptOption("2", "b")))
+    }
+}
+
+class HostileTextTest {
+    private fun convert(s: String) = mathToUnicode(linkFileRefs(codexCitations(codexDirectives(s))))
+
+    @Test fun `a stray percent sign keeps the name as written`() {
+        assertEquals("at [100%.md](file:///tmp/100%.md)", linkFileRefs("at file:///tmp/100%.md"))
+        assertEquals("[%s](file://%s)", linkFileRefs("file://%s"))
+    }
+
+    // Each took from seconds to over a minute at this size (and the last three overflowed the stack).
+    @Test(timeout = 20_000) fun `long repetitive text converts in linear time`() {
+        for (u in listOf("[", "[1,", "[a](", "[a](<", "[a](< ", "\\(", "\\[", "\$x\$ ", "【F:", "\uE200a\uE202")) {
+            val s = "`a` file:///x.md " + u.repeat(100_000 / u.length)
+            convert(s)
+            fileLinkLabels(listOf(s))
+        }
+        urlRanges("https://x.io/" + ")".repeat(100_000))
+        convert("`" + "/a".repeat(9000) + "`")
+        convert(">".repeat(19_000) + "\$x\$")
+        convert("\uE200visualize\uE202{\"path\":\"" + "a".repeat(50_000) + "\"}\uE201")
+    }
+
+    @Test fun `a formula after an unclosed one still converts`() {
+        assertEquals("\\(a `c` x² \\(b\n\nx²", mathToUnicode("\\(a `c` \\(x^2\\) \\(b\n\n\\(x^2\\)"))
+    }
+
+    @Test fun `links inside brackets are still kept`() {
+        val kept = "[see [`a/b.md`](x.md) and [![`c/d.png`](e.png)](f.md)"
+        assertEquals(kept, linkFileRefs(kept))
+    }
+
+    @Test fun `display math after a long line starts a new one`() =
+        assertEquals("a".repeat(300) + "\nx²", mathToUnicode("a".repeat(300) + " $\$x^2$$"))
 }

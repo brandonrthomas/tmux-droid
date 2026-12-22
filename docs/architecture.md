@@ -9,7 +9,8 @@ The wire format itself is in [protocol.md](protocol.md).
 Android app ──SSH──▶ tdroid-agent serve        (python3 stdlib, one per connection)
   Kotlin/Compose      JSON lines                │ tmux list-panes / capture-pane / display-message
   sshj                stdin/stdout              │ tmux load-buffer / paste-buffer / send-keys
-                                                │ tmux new-window / rename-window / kill-pane
+                                                │ tmux new-session / new-window / split-window / rename-window / kill-pane
+                                                │ tmux resize-pane -Z / select-pane (zoom while viewed)
                                                 │ /proc (process tree)
                                                 │ ~/.claude/sessions/<pid>.json
                                                 │ ~/.claude/clatter/registry/*.json
@@ -19,7 +20,7 @@ Android app ──SSH──▶ tdroid-agent serve        (python3 stdlib, one pe
 
 - The app opens one SSH connection per enabled server and runs `exec "$HOME/.local/bin/tdroid-agent" serve` on it.
 - The helper is not a daemon and opens no port. It lives as long as that SSH channel.
-- The helper never attaches a tmux client and never runs `resize-*`. Window sizes are never touched.
+- The helper never attaches a tmux client, and window sizes are never touched. Besides a split you ask for, it changes the layout only by zooming the open pane (`resize-pane -Z`) and putting the window back afterwards: see [helper.md → What it touches](helper.md#what-it-touches).
 - The helper talks to the default tmux server of the SSH user, or the one named by `TDROID_TMUX_SOCKET`.
 
 ## The helper
@@ -42,7 +43,7 @@ Reference: [helper.md](helper.md).
 |---|---|---|
 | Open pane's screen (`capture-pane`, hash, emit `screen` on change) | 100 ms – 1 s, adaptive | foreground |
 | Open pane's transcript (read appended lines, emit `messages`) | every loop pass, same cadence as the screen | foreground |
-| Pane list refresh (`list-panes`, emit `panes` on change; a failed listing skips the cycle and keeps the last list, never sends `panes: []`) | 5 s | both |
+| Pane list refresh (`list-panes`, emit `panes` on change; a failed listing skips the cycle and keeps the last list, never sends `panes: []`) | 5 s (1 s for 4 s after Codex's rewind mode closes, until its new segment file is found) | both |
 | Activity sweep over all panes (emit `activity`) | 3 s | foreground |
 | Claude transcript activity (emit `activity`) | 5 s | both |
 | Claude state check for every Claude pane (emit `state`), from the states the pane list refresh in the same pass just read | 5 s | both |
@@ -81,7 +82,7 @@ For each Claude pane:
    Each file's first `cwd` is read once and cached (re-read only if the file is replaced, or grows while it has none yet), so the scan every 5 s costs one `stat` per transcript.
 5. Nothing found: `claude` is `{"sessionId": null, "name": null, "transcript": false, "state": …}`, with the state read from the screen (a fresh Claude at its trust prompt is `waiting`).
 
-The session name comes from the transcript's title lines. The first lookup scans the whole file, a line at a time; later lookups read only complete lines appended since.
+The session name comes from the transcript's title lines, unless Claude's own record of the running session holds a name the user gave (a branched session's file can end with the original's title). The first lookup scans the whole file; later lookups read only complete lines appended since. What was found is kept in `names.json` (next to `STATE_DIR`), so a restarted helper reads only what is new.
 
 ### One pane per session file
 
@@ -120,7 +121,7 @@ In both formats, `Script running with cell ID <cell>` is no result: the script y
 
 A rewind (Esc Esc, pick a message, Enter) or a fork (`codex fork`) starts a new segment file, `rollout-<time>-<thread>_<segment>.jsonl` or the fork's own thread file. Its `session_meta` has `history_base`: the thread or segment id it continues (`thread_id`) and how many of that file's bytes (`end_byte_offset`); that one may continue another. The chat view reads through this chain, so it shows the conversation up to the rewind point, then the new messages; the abandoned turns stay out. Earlier messages (`more`) come from the chain too.
 
-Codex panes are `waiting` while a menu is up, `working` while its busy line (`• Working (3s • esc to interrupt)`: only `(<n>s … esc to interrupt)` in parentheses counts) shows or its rollout's last turn record is `task_started` rather than `task_complete` / `turn_aborted` (read incrementally, so megabytes written within a turn don't hide it) and the file changed in the last 120 s, else `idle`. Codex hides its busy line while it streams a reply, so the screen alone would read `idle` then. The hook state file isn't used for Codex.
+Codex panes are `waiting` while a menu is up, `working` while its busy line (`• Working (3s • esc to interrupt)`: only `(<n>s … esc to interrupt)` in parentheses counts) shows or its rollout's last turn record is `task_started` rather than `task_complete` / `turn_aborted` or the turn's final answer (an `AgentMessage` with `phase` `final_answer`: codex-cli 0.179 writes `task_complete` about 0.2 s after it, while the chat already shows the reply) (read incrementally, so megabytes written within a turn don't hide it) and the file changed in the last 120 s, else `idle`. Codex hides its busy line while it streams a reply, so the screen alone would read `idle` then. The hook state file isn't used for Codex.
 
 ## Finding a pane's agy session
 
@@ -152,7 +153,7 @@ The file's header line (`"type": "session"`) selects the pi reader. Each pi entr
 
 ## State detection
 
-Each Claude pane is `working`, `idle`, `waiting` or `unknown`. A pi pane is classified from its screen only: a pi selector → `waiting`, pi's busy line → `working`, else `idle` (see [protocol.md → pi selectors](protocol.md#pi-selectors) and the `status` field).
+Each Claude pane is `working`, `idle`, `waiting` or `unknown`. A pi pane is classified from its screen only: a pi selector → `waiting`, pi's busy line → `working`, its input box → `idle`, else `unknown` (see [protocol.md → pi selectors](protocol.md#pi-selectors) and the `status` field).
 
 ### Hook state files (optional)
 
@@ -172,12 +173,12 @@ The formats were taken from real Claude Code 2.1.314 screens.
 2. A spinner line anywhere on screen, `<glyph> <Verb>… (12s · …`, or the text `esc to interrupt` → **working**.
    - The input box stays visible while Claude works, so this check must come before idle.
    - A finished turn leaves `✻ Brewed for 6s · done 7:52 PM` (no ellipsis), which doesn't match.
-3. A dialog under a `▔▔▔` rule with no input box below it (2.1.332: the Settings dialog of `/cost`, `/status`, `/config`) → **waiting**: it holds the agent until you close it, and Claude's own sessions record says `waiting` for it too.
-4. A line that is `❯` (or starts with `❯ `) between two full-width `─` rules → **idle**. (The input box's `❯` is followed by U+00A0.)
+3. A dialog under a `▔▔▔` rule with no input box below it (2.1.332: the Settings dialog of `/cost`, `/status`, `/config`) → **waiting**: it holds the agent until you close it, and Claude's own sessions record says `waiting` for it too. Unless a busy row shows in it (`✻ Summarizing…`, rewind's "Summarize from here" on 2.1.353) → **working**.
+4. The input box: a full-width `─` rule, a line that is `❯` (or starts with `❯ `), the rows its text goes on to (indented 2), and a `─` rule → **idle**. (The input box's `❯` is followed by U+00A0.) Several rows (a long or multi-line message in it, as after a rewind) count too; they read as unknown before 2026-12-20.
    Clatter's `bus_screen_input_line` uses the same input-box check.
 5. Otherwise → **unknown**.
 
-The thread view also treats a menu in the latest `screen` event as waiting, before the 5 s state check catches up.
+The thread view also treats a menu in the latest `screen` event as waiting, and an agent's busy line (`status`) as working, before the 5 s state check catches up.
 
 ## Transcript reading
 
@@ -191,11 +192,17 @@ Claude transcripts are append-only JSONL files that can be tens of MB. pi sessio
 - **Bad lines:** a line that raises while being normalized is skipped (it would fail the same way on every retry) and reported once as an `error` event; the lines after it are read as usual. Windows are read a line at a time, not as one block.
 - **`history`:** with `before`, the same backward read, widened until the window holds that message with more than `limit` messages ahead of it, or reaches the start of the file. The cost grows with how far back the page is, not with the file size. The branch filter gives the same answer on a window as on the whole file: parents are written before their children, so the current branch's chain, once it leaves the window, never comes back. A `before` that isn't found reads the whole file.
 - **Memory:** a normalizer keeps the newest 300 tool calls (`TOOL_KEEP`) for pairing results; a result for an older one is dropped. The per-transcript activity readers are dropped when no current pane uses their transcript.
-- **`search`:** each raw line is checked for every query word as bytes before any JSON parsing, so a non-matching file costs one read. A line that passes goes through the session's normalizer, as the chat reads it (a Codex rollout with the segments it continues, agy's steps); only user and assistant text counts. A file with hits is read once more, every line normalized, so only the current branch's hits count (see Branches below; a Codex chain is already its branch).
+- **`search`:** each raw line is checked for the ASCII part of every query word as bytes before any JSON parsing, so a non-matching file costs one read (a query with no such part, like `&&`, parses every line). A line that passes goes through the session's normalizer, as the chat reads it (a Codex rollout with the segments it continues, agy's steps); only user and assistant text counts. A file with hits is read once more, every line normalized, so only the current branch's hits count (see Branches below; a Codex chain is already its branch).
 
-**Branches.** Claude entries point at their parent (`parentUuid`, or `logicalParentUuid` across a compaction), and pi entries at theirs (`parentId`). A rewind continues from an older entry and leaves the old branch in the file. The reader keeps only messages whose entry is an ancestor of the newest entry (sidechains always shown); tool results that hang off their tool call still fill in its card. A new prompt whose parent isn't the newest entry marks a rewind, and the follower reloads the tail with `initial: true`. This holds when the parent is older than the 50 messages loaded on open: the parent need not have been read. Replaying a real 2,000-entry transcript, normal flow never triggered it; an edited message did.
+**Branches.** Claude entries point at their parent (`parentUuid`, or `logicalParentUuid` across a compaction), and pi entries at theirs (`parentId`). A rewind continues from an older entry and leaves the old branch in the file. The reader keeps only messages whose entry is an ancestor of the newest entry, plus the rest of a Claude reply that is partly one (parallel tool calls whose results came back out of order; same `message.id`) (sidechains always shown); tool results that hang off their tool call still fill in its card. A new prompt whose parent isn't the newest entry marks a rewind, and the follower reloads the tail with `initial: true`. This holds when the parent is older than the 50 messages loaded on open: the parent need not have been read. Replaying a real 2,000-entry transcript, normal flow never triggered it; an edited message did. A compaction's boundary (no `parentUuid`, a `logicalParentUuid`) counts like a prompt: rewind's "Summarize from here" summarizes from an older message, and its boundary continues from there.
+
+**Claude's rewind seen on screen.** Claude Code's `/rewind` (Esc Esc) writes nothing to the transcript until the next prompt (checked on 2.1.353): "Restore conversation" (or "Restore code and conversation", or "Summarize from here") only redraws the screen and puts the chosen message back in the input box. So once the rewind dialog (a prompt with question `Rewind`) has been up, the next screen whose input box holds text is matched against your messages on the current branch (spaces ignored, as Claude wraps it in the box); the newest match ends the branch at its parent, and the helper sends a fresh `messages` list (`initial: true`). The cut is `(leaf, cut)`: it holds only while `leaf` is still the newest entry, and any newer entry reloads the branch from the file (the next prompt continues from the cut anyway). It is kept per transcript in `rewind.json` next to `STATE_DIR` (newest 50), because the helper restarts with every connection, and `open` and `history` apply it. Text in the input box with no rewind dialog before it (↑ recalls your last message) changes nothing. "Restore code" leaves the input box empty and the chat as it is.
 
 agy's steps have no parent pointers. Its `/rewind` leaves the abandoned steps in the file and appends the new ones, from your new message on, reusing their indexes (… 96, 97, 36, 37). The reader keeps the current branch as a stack of steps: a message (`USER_INPUT`) whose index is at or below the top of the stack pops the steps it replaces, which marks a rewind (the follower reloads, as above). Any other step just goes on top, so one written late, with a lower index, is never taken for a rewind. An image id carries its step's time, so it finds that step's image, not one from an abandoned step with the same index.
+
+agy's rewind seen at once. agy writes the rewind to its transcript only with your next message, but it cuts its conversation database (`<data>/conversations/<id>.db`, table `steps`, one row per step `idx`) at once (checked on agy 1.6.1, Esc Esc's chat-only picker). The helper reads that table's newest `idx` (read-only, `mode=ro`: agy has the database open) when the open pane's rewind picker (question `Rewind Conversation…`) closes (each poll for 4 s, until it finds a cut), and whenever the transcript of a conversation it saw rewound grows (a step of the abandoned turn written late). It cuts only when that `idx` fell below its value when the picker opened, and is below the newest step on the current branch: agy's database can trail its transcript by a whole exchange with no rewind at all (a live pane, 2026-12-20: 709 against 714), so a lower number alone proves nothing, and the pane being opened is no trigger (a rewind made while no app watched shows with your next message, as before). Then the branch ends at the step with that index: the same `(leaf, cut)` as Claude's, kept in `rewind.json`, and a fresh `messages` list (`initial: true`). An abandoned turn's running tool card leaves the chat with it. During a turn the database is ahead of the transcript (a step is in it from its start, in the transcript once it completes), and a database behind it is a rewind only right after the picker.
+
+Codex's rewind writes a new segment file (above) a moment after Enter (up to about 3 s on codex-cli 0.179); the pane scan finds it, so for 4 s after the rewind mode (`Rewind to a message`) closes the pane list is refreshed every second instead of every 5 s.
 
 Normalization rules and message ids: [protocol.md → Message object](protocol.md#message-object-claude-transcript-normalized).
 

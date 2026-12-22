@@ -289,6 +289,17 @@ internal fun liveEdit(old: String, new: String): Pair<Int, String> {
 /** A typed character as a tmux key name (a space has to be `Space`). */
 internal fun charKey(ch: Char): String = if (ch == ' ') "Space" else ch.toString()
 
+private val EXIT_HINT_RE = Regex("""(?i)(?:ctrl ?[+-] ?c|\^c) again to (?:exit|quit)""")
+// Claude's own marker while its full-screen view is scrolled up: "Jump to bottom (ctrl+end) ↓", "1 new message (ctrl+end) ↓"
+private val SCROLLED_UP_RE = Regex("""\(ctrl\+end\) ↓""")
+
+/** Whether an agent's [screen] says one more ^C exits it, in its bottom rows (Claude: "ctrl+c again to exit"). */
+internal fun exitHint(screen: String): Boolean =
+    screen.lines().map(Ansi::strip).filter { it.isNotBlank() }.takeLast(5).any { EXIT_HINT_RE.containsMatchIn(it) }
+
+/** Whether Claude's [screen] is scrolled up from its bottom (Ctrl+End goes back). */
+internal fun claudeScrolledUp(screen: String): Boolean = SCROLLED_UP_RE.containsMatchIn(Ansi.strip(screen))
+
 /** What Send sends with Ctrl/Alt latched: each character as a modified key, or a modified Enter for an empty box. */
 internal fun modifiedSendKeys(draft: String, ctrl: Boolean, alt: Boolean, shift: Boolean = false): List<String> =
     if (draft.isEmpty()) listOf(modifiedKey("Enter", ctrl, alt, shift))
@@ -296,6 +307,30 @@ internal fun modifiedSendKeys(draft: String, ctrl: Boolean, alt: Boolean, shift:
 
 /** The keys that pick a menu option: its `keys` (pi, Codex, agy), else its digit. */
 internal fun promptKeys(o: PromptOption): List<String> = o.keys.ifEmpty { listOf(o.key) }
+
+/** An option's name on the one-row card: its key; without one its place in the list, or, among numbered options, where
+ *  its place would read as another one's number, the start of its label. */
+internal fun shortLabel(options: List<PromptOption>, i: Int): String = options[i].key.ifEmpty {
+    if (options.any { o -> o.key.toIntOrNull() != null }) options[i].label.take(8).trim() else "${i + 1}"
+}
+
+/** Options that move something in a menu and answer nothing (agy's effort, the highlight in Codex's rewind): taps may repeat. */
+internal fun isStep(o: PromptOption): Boolean = o.keys.singleOrNull() in setOf("Left", "Right", "h", "l")
+
+/** Same menu, whatever is highlighted in it, except in a picker, whose taps are there to move the highlight. */
+private fun sameMenu(a: Prompt, b: Prompt): Boolean = if (a.apply.isNotEmpty()) a == b
+    else a.id == b.id && a.question == b.question && a.detail == b.detail && a.options.map { it.label } == b.options.map { it.label }
+
+/**
+ * Whether a tap on the card of [shown] counts, [since] ms after the last one that did, on [picked] (null: that one
+ * failed, or its menu closed). Not while the answered menu still shows (3 s at most, so the card never stays dead),
+ * nor within 0.4 s at all: a double tap's second one would answer the next menu before it was read.
+ */
+internal fun tapCounts(picked: Prompt?, shown: Prompt, since: Long): Boolean =
+    since >= 3000 || since >= 400 && (picked == null || !sameMenu(picked, shown))
+
+/** `send`'s `prompt`: the id of the menu shown, "" for none, null (left out) for a menu an older helper gave no id. */
+internal fun shownPromptId(prompt: Prompt?): String? = if (prompt == null) "" else prompt.id.ifEmpty { null }
 
 /** What the composer's Send button does. */
 internal sealed interface SendAction {
@@ -329,6 +364,80 @@ internal fun sendAction(draft: String, live: Boolean, ctrl: Boolean, alt: Boolea
 internal fun sendEnabled(draft: String, live: Boolean, ctrl: Boolean, alt: Boolean, promptShown: Boolean,
                          shift: Boolean = false): Boolean =
     live || draft.isNotEmpty() || !promptShown || ctrl || alt || shift
+
+// ---- the agent's input line (screen `input`) ----
+
+/** Whether a menu holds the agent (Send-Enter and the Agent menu off): a card, or "waiting" with no input line
+ *  visible. A visible input line means no menu: an idle Claude can read "waiting" from its idle hook. */
+internal fun menuUp(promptShown: Boolean, state: String?, input: String?): Boolean =
+    promptShown || (state == "waiting" && input == null)
+
+/** What to show above the composer when the helper recognises nothing on an agent's screen. */
+internal const val LAYOUT_NOTE = "Screen layout not recognised: check Screen before sending"
+
+/** How long state `unknown` lasts before the app says so. The state is polled every 5 s: an agent just started ([known]
+ *  false: no other state seen yet) gets a second poll first. */
+internal fun unknownDelay(known: Boolean): Long = if (known) 3_000 else 8_000
+
+/**
+ * Whether the composer may take the agent's input line: a menu was up (or the thread just opened) since the
+ * input line last showed. Claude's and Codex's rewind close their menu on your old message in the input line.
+ */
+internal fun inputArmed(armed: Boolean, promptUp: Boolean, input: String?): Boolean = promptUp || (armed && input == null)
+
+/** The input line's text for an empty composer to take (to edit, then Send replaces it), else null. */
+internal fun inputToAdopt(draft: String, live: Boolean, input: String?, armed: Boolean): String? =
+    input?.takeIf { armed && it.isNotEmpty() && draft.isEmpty() && !live }
+
+/**
+ * Said over the composer when the agent's input line holds text the composer didn't take from it: with a
+ * draft, that Send pastes after it; without one, that it is there at all ([hidden]: the chat view, where
+ * the agent's own input line isn't on screen).
+ */
+internal fun inputNote(agent: String, input: String?, adopted: String?, draft: String, hidden: Boolean): String? {
+    if (input.isNullOrEmpty() || adopted != null || (draft.isEmpty() && !hidden)) return null
+    val held = "“${input.lineSequence().first().take(60)}”"
+    return if (draft.isEmpty()) "In $agent's input line, not sent: $held (tap to edit it here)"
+    else "$agent's input line already holds $held: Send adds to it"
+}
+
+// ---- the Agent button (thread header) ----
+
+/**
+ * An item of the thread header's Agent menu. [send] is a [SendAction.Text] (typed into the agent's input
+ * line, then Enter) or [SendAction.Keys]. [screen]: show the screen view, where the agent's own UI is (no
+ * card for it). [idleOnly]: off while the agent works (its first key would stop the turn). [busyNote]: a
+ * toast when picked while the agent works (it queues the command).
+ */
+internal data class AgentAction(val label: String, val send: SendAction, val screen: Boolean = false, val idleOnly: Boolean = false,
+                                val busyNote: String? = null)
+
+/**
+ * The Agent menu for a harness: its own command or keys for each item, so it opens its own menu, which
+ * the helper turns into a card (checked 2026-12-20 on Claude Code 2.1.353, codex-cli 0.179, agy 1.6.1).
+ * Codex has no /rewind: Esc Esc on an empty composer starts it, and it ends with the message back in
+ * Codex's composer, on screen (an empty message box takes it too). agy's /rewind also puts the workspace
+ * files back as they were (agy 1.6.1, with no confirmation): Esc Esc opens its chat-only picker instead.
+ * Both are off while the agent works (its first Esc would stop the turn). pi isn't covered: none.
+ */
+internal fun agentActions(harness: String): List<AgentAction> = when (harness) {
+    "claude" -> listOf(
+        AgentAction("Model & effort", SendAction.Text("/model")),
+        AgentAction("Rewind", SendAction.Text("/rewind"), busyNote = "Claude will show the rewind list when this turn ends"),
+        AgentAction("Resume", SendAction.Text("/resume")),
+    )
+    "agy" -> listOf(
+        AgentAction("Model & effort", SendAction.Text("/model")),
+        AgentAction("Rewind", SendAction.Keys(listOf("Escape", "Escape")), idleOnly = true),
+        AgentAction("Resume", SendAction.Text("/resume")),
+    )
+    "codex" -> listOf(
+        AgentAction("Model & effort", SendAction.Text("/model")),
+        AgentAction("Rewind", SendAction.Keys(listOf("Escape", "Escape")), screen = true, idleOnly = true),
+        AgentAction("Resume", SendAction.Text("/resume")),
+    )
+    else -> emptyList()
+}
 
 // ---- server form (Screens) ----
 
@@ -462,6 +571,12 @@ internal fun tableColumnWidths(rows: List<List<Int>>, min: Int, max: Int): List<
     return List(n) { c -> rows.maxOf { it.getOrElse(c) { 0 } }.coerceIn(min, max) }
 }
 
+/** A table with more columns shows as its markdown source: about 2,300 are wider than Compose can lay out, a crash. */
+internal const val TABLE_COLUMNS_MAX = 100
+
+/** Text from this length on is converted and parsed off the main thread; shorter before the first draw (else a reply is blank at first). */
+internal const val MARKDOWN_ASYNC = 20_000
+
 // ---- inbox pins ----
 
 /** A pinned pane, as stored: server name and tmux pane id. */
@@ -532,11 +647,12 @@ private val URL_RE = Regex("""https?://[^\s<>"'`]+""")
 /** Ranges of bare http(s) URLs in [text], without trailing punctuation or an unmatched closing bracket. */
 internal fun urlRanges(text: String): List<IntRange> = URL_RE.findAll(text).map { m ->
     var end = m.range.last
+    var round = m.value.count { it == ')' } - m.value.count { it == '(' }  // closing ones too many
+    var square = m.value.count { it == ']' } - m.value.count { it == '[' }
     while (end > m.range.first) {
         val c = text[end]
-        val unmatched = (c == ')' && text.substring(m.range.first, end + 1).count { it == '(' } < text.substring(m.range.first, end + 1).count { it == ')' }) ||
-            (c == ']' && text.substring(m.range.first, end + 1).count { it == '[' } < text.substring(m.range.first, end + 1).count { it == ']' })
-        if (c in ".,;:!?'\"" || unmatched) end-- else break
+        if (c == ')' && round > 0) round-- else if (c == ']' && square > 0) square-- else if (c !in ".,;:!?'\"") break
+        end--
     }
     m.range.first..end
 }.toList()
@@ -559,6 +675,15 @@ internal fun isWebUrl(url: String): Boolean = WEB_URL_RE.matches(url)
 
 /** The helper's `file` replies carry this much; a file is viewed only when one reply holds all of it. */
 internal const val FILE_VIEW_MAX = 2L * 1024 * 1024
+/** Bigger markdown files open in the text viewer: rendering one is done whole, on the main thread. */
+internal const val MARKDOWN_VIEW_MAX = 300_000
+
+/** A file size for people: 980 bytes, 14 KB, 2.1 MB. */
+internal fun sizeText(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes bytes"
+    bytes < 1024 * 1024 -> "${(bytes + 512) / 1024} KB"
+    else -> String.format(java.util.Locale.ROOT, "%.1f MB", bytes / 1048576.0)
+}
 
 private val SCHEME_RE = Regex("""^[A-Za-z][A-Za-z0-9+.-]*:""")
 private val LINE_SUFFIX_RE = Regex("""^[^:]+:\d+(:\d+)?(#.*)?$""")
@@ -573,11 +698,16 @@ private val EDITOR_LINK_RE = Regex("""(?i)^(vscode|vscode-insiders|cursor|windsu
 internal fun isFileLink(target: String): Boolean {
     val t = target.trim().removeSurrounding("<", ">")
     if (t.isEmpty() || t.startsWith("#") || isWebUrl(t)) return false
-    if (t.startsWith("file:", ignoreCase = true) || EDITOR_LINK_RE.containsMatchIn(t)) return true
+    if (t.startsWith("file:", ignoreCase = true) || t.startsWith("sandbox:", ignoreCase = true) ||
+        EDITOR_LINK_RE.containsMatchIn(t)) return true  // sandbox:/abs/path: ChatGPT's download links, which Codex writes
     return !SCHEME_RE.containsMatchIn(t) || LINE_SUFFIX_RE.matches(t)  // "notes.md:12" looks like a scheme
 }
 
-private val CITATION_RE = Regex("""【F:([^†】\n<>]+)(?:†L(\d+)(?:-L\d+)?)?】""")
+/** A link's target or a path longer than this isn't one. The bound also keeps the regexes below from reading a long
+ *  line to its end from each unclosed bracket in it (100,000 of them took a minute). */
+private const val REF_MAX = 1000
+
+private val CITATION_RE = Regex("""【F:([^†】\n<>]{1,$REF_MAX})(?:†L(\d+)(?:-L\d+)?)?】""")
 
 /** Codex's file citations (`【F:src/a.py†L12-L20】`, older replies) as markdown links to the file and line. */
 internal fun codexCitations(md: String): String = CITATION_RE.replace(md) { m ->
@@ -585,7 +715,25 @@ internal fun codexCitations(md: String): String = CITATION_RE.replace(md) { m ->
     if (line.isEmpty()) "[$path](<$path>)" else "[$path:$line](<$path#L$line>)"
 }
 
-private val MD_LINK_RE = Regex("""\[([^\]\n]+)]\(\s*(<[^>\n]+>|[^)\s]+)""")
+// Codex's inline directives: U+E200 name U+E202 args U+E201 (cite, genui, visualize, …).
+private val DIRECTIVE_RE = Regex("\uE200(\\w+)\uE202([^\uE200\uE201]*)\uE201")
+private val JSON_PATH_RE = Regex(""""path"\s*:\s*"([^"\\]*+(?:\\.[^"\\]*+)*+)"""")
+
+/**
+ * Codex's inline directives in [md], which its own screen draws as "Visualization unavailable on this
+ * device" or not at all: `visualize` ({"path": an HTML file}) becomes a link to that file on a line
+ * of its own; the rest (`cite`, `genui`: references to its web results) go.
+ */
+internal fun codexDirectives(md: String): String = if ('\uE200' !in md) md else DIRECTIVE_RE.replace(md) { m ->
+    val path = if (m.groupValues[1] == "visualize") JSON_PATH_RE.find(m.groupValues[2])?.groupValues?.get(1)
+        ?.replace("\\/", "/")?.replace("\\\\", "\\") else null
+    if (path.isNullOrBlank()) "" else "\n\n[Visualization: ${path.substringAfterLast('/')}](<$path>)\n\n"
+}
+
+/** Whether a viewed file is a web page (Codex's visualizations): the viewer renders it. */
+internal fun isHtmlPath(path: String) = path.substringAfterLast('.', "").lowercase() in setOf("html", "htm")
+
+private val MD_LINK_RE = Regex("""\[([^\[\]\n]+)]\(\s*(<[^>\n]{1,$REF_MAX}>|[^)\s]+)""")
 
 /** File links' labels in markdown [texts] → their targets; a later label wins. For [linkUnderlined]. */
 internal fun fileLinkLabels(texts: List<String>): Map<String, String> =
@@ -767,8 +915,11 @@ internal fun withSnippet(draft: String, s: String): String = (if (draft.isBlank(
  * followed by a digit, with no blank line between, so "costs $5 and $10" and "$HOME" stay. An escaped
  * `\$`, fenced code and code spans are never math. Everything else stays byte for byte.
  */
-internal fun mathToUnicode(md: String): String {
-    if ('$' !in md && "\\(" !in md && "\\[" !in md) return md
+internal fun mathToUnicode(md: String): String =
+    if ('$' !in md && "\\(" !in md && "\\[" !in md) md else mapProse(md, ::mathInProse)
+
+/** [md] with [f] applied to each run of text outside fenced code blocks; the fences stay as they are. */
+private fun mapProse(md: String, f: (String) -> String): String {
     val out = StringBuilder()
     val prose = StringBuilder()
     var fence: String? = null  // the open code fence's marker
@@ -780,7 +931,7 @@ internal fun mathToUnicode(md: String): String {
         val m = FENCE_RE.matchEntire(line.trimEnd('\n', '\r'))
         if (fence == null) {
             if (m != null && !(m.groupValues[1][0] == '`' && '`' in m.groupValues[2])) {
-                out.append(mathInProse(prose.toString())); prose.clear()
+                out.append(f(prose.toString())); prose.clear()
                 fence = m.groupValues[1]
                 out.append(line)
             } else prose.append(line)
@@ -790,14 +941,68 @@ internal fun mathToUnicode(md: String): String {
         }
         start = end
     }
-    return out.append(mathInProse(prose.toString())).toString()
+    return out.append(f(prose.toString())).toString()
 }
+
+// A link (kept), a code span, or a bare file: URI, in that order of precedence.
+private val REF_RE = Regex("""(!?\[[^\[\]\n]*]\([^)\n]{0,$REF_MAX}\))|`([^`\n]+)`|(file://[^\s)>\]"'`]+)""")
+private val FILE_EXTS = setOf("md", "markdown", "txt", "py", "lean", "json", "jsonl", "sh", "log", "out", "pdf", "html", "htm",
+    "tex", "csv", "tsv", "yaml", "yml", "toml", "kt", "kts", "java", "js", "mjs", "ts", "rs", "go", "c", "h", "cpp", "diff",
+    "patch", "png", "jpg", "jpeg", "gif", "webp", "svg", "zip", "gz", "ipynb", "xml", "ini", "cfg", "conf", "sql")
+// File names that link without a folder: documents and data an agent hands over, not source files
+private val DOC_EXTS = setOf("md", "markdown", "txt", "pdf", "html", "htm", "log", "out", "csv", "tsv", "json", "jsonl",
+    "zip", "gz", "png", "jpg", "jpeg", "gif", "webp", "svg", "tex", "diff", "patch", "ipynb")
+// A path in a code span: rooted (/, ~/, ./, ../) or with a known file extension, no spaces, an optional :line[:col].
+private val CODE_PATH_RE = Regex("""(?:~?/|\.\.?/)?[\w.@+-]+(?:/[\w.@+-]+)*/?(?::\d+(?::\d+)?)?""")
+
+/** Whether code span text [s] names a file or folder (see [linkFileRefs]). */
+internal fun isCodePath(s: String): Boolean {
+    if (s.length > REF_MAX || !CODE_PATH_RE.matches(s)) return false
+    val path = s.replace(Regex(""":\d+(:\d+)?$"""), "")
+    if (path.startsWith("/") || path.startsWith("~/") || path.startsWith("./") || path.startsWith("../")) return path.length > 1
+    val name = path.substringAfterLast('/')
+    val ext = name.substringAfterLast('.', "").lowercase()
+    val stem = name.substringBeforeLast('.')
+    // `a.b.c` is a dotted name, not C source: a one-letter extension only after a dotless stem
+    if ('/' !in path && ext !in DOC_EXTS) return false  // `tdroid_agent.py` alone is usually a mention, not a path here
+    return ext in FILE_EXTS && stem.isNotEmpty() && (ext.length > 1 || '.' !in stem || '/' in path)
+}
+
+/**
+ * File references that agents write as plain text made into file links ([isFileLink]): a path in a
+ * code span (`` `docs/notes.md` ``, `` `src/a.py:12` ``, how Claude refers to files) stays code inside
+ * the link; a bare `file://` URI (agy) gets its file name as the label. Links and fenced code stay.
+ */
+internal fun linkFileRefs(md: String): String =
+    if ('`' !in md && "file://" !in md) md else mapProse(md) { p ->
+        REF_RE.replace(p) { m ->
+            val (link, code, uri) = m.destructured
+            when {
+                link.isNotEmpty() -> m.value
+                code.isNotEmpty() -> if (isCodePath(code.trim())) "[`$code`](<${code.trim()}>)" else m.value
+                else -> {
+                    val u = uri.trimEnd('.', ',', ';', ':', '!', '?')
+                    val raw = u.substringAfterLast('/').substringBefore('#')
+                    // decode throws on a stray `%` (100%.md, file://%s)
+                    val name = runCatching { java.net.URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrDefault(raw).ifEmpty { u }
+                    // no <…> around it: the parser drops an angle-bracketed file: destination (seen on the emulator)
+                    "[${name.replace("[", "\\[").replace("]", "\\]")}]($u)" + uri.substring(u.length)
+                }
+            }
+        }
+    }
 
 private val FENCE_RE = Regex("""[ \t]*(`{3,}|~{3,})(.*)""")
 
 /** [mathToUnicode] for text outside fenced code. */
 private fun mathInProse(p: String): String {
     val b = StringBuilder()
+    // Per closer, how far a failed search for it got: none before that, so "\(" 100,000 times is read once.
+    val none = HashMap<String, Int>()
+    fun endOf(from: Int, close: String): Int {
+        if (from < (none[close] ?: 0)) return -1
+        return mathEnd(p, from, close).also { if (it < 0) none[close] = it.inv() }
+    }
     var i = 0
     while (i < p.length) {
         val c = p[i]
@@ -810,13 +1015,13 @@ private fun mathInProse(p: String): String {
             }
             c == '\\' && i + 1 < p.length && (p[i + 1] == '(' || p[i + 1] == '[') -> {
                 val display = p[i + 1] == '['
-                val end = mathEnd(p, i + 2, if (display) "\\]" else "\\)")
+                val end = endOf(i + 2, if (display) "\\]" else "\\)")
                 if (end < 0) { b.append(p, i, i + 2); i += 2 }
                 else i = putMath(b, p, p.substring(i + 2, end), display, end + 2)
             }
             c == '\\' -> { b.append(p, i, minOf(i + 2, p.length)); i += 2 }  // an escape (`\$`) is never a delimiter
             p.startsWith("$$", i) -> {
-                val end = mathEnd(p, i + 2, "$$")
+                val end = endOf(i + 2, "$$")
                 if (end <= i + 2) { b.append("$$"); i += 2 }
                 else i = putMath(b, p, p.substring(i + 2, end), true, end + 2)
             }
@@ -852,7 +1057,8 @@ private fun closingTicks(p: String, from: Int, n: Int): Int {
 }
 
 /**
- * Where [close] ends the math starting at [from], skipping escapes (`\$`), or -1. Math never holds a
+ * Where [close] ends the math starting at [from], skipping escapes (`\$`), or the complement (negative) of where
+ * the search gave up. Math never holds a
  * backtick: a code span outranks it, so "$10 and `$x$`" is a price and code, not math up to the code's `$`.
  */
 private fun mathEnd(p: String, from: Int, close: String): Int {
@@ -860,10 +1066,10 @@ private fun mathEnd(p: String, from: Int, close: String): Int {
     while (j < p.length) {
         if (p.startsWith(close, j)) return j
         if (p[j] == '\\') j += 2
-        else if (p[j] == '`' || p[j] == '\n' && blankAfter(p, j)) return -1
+        else if (p[j] == '`' || p[j] == '\n' && blankAfter(p, j)) return j.inv()
         else j++
     }
-    return -1
+    return j.inv()
 }
 
 /** Where the `$` closing inline math opened at [i] is, by pandoc's rules, or -1. */
@@ -885,7 +1091,8 @@ private fun dollarEnd(p: String, i: Int): Int {
 /** Appends [tex] as Unicode (display math on a line of its own); returns where the text goes on in [p]. */
 private fun putMath(b: StringBuilder, p: String, tex: String, display: Boolean, after: Int): Int {
     val text = texToUnicode(tex)
-    val lineStart = BLOCK_START_RE.matches(b.substring(b.lastIndexOf('\n') + 1))
+    val tail = b.substring(maxOf(0, b.length - 200))  // markers never fill 200 characters; a long line isn't read again for each formula
+    val lineStart = (tail.length == b.length || '\n' in tail) && BLOCK_START_RE.matches(tail.substringAfterLast('\n'))
     if (!display) { b.append(mdEscape(text, lineStart)); return after }
     if (!lineStart) { while (b.endsWith(' ') || b.endsWith('\t')) b.setLength(b.length - 1); b.append('\n') }
     b.append(mdEscape(text, true))

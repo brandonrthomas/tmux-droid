@@ -146,31 +146,27 @@ class KeyManager(context: Context) {
     }
 }
 
-class HostKeyMismatch(host: String, expected: String, got: String) :
-    Exception("Host key for $host changed: pinned $expected, got $got")
+/** A host key that isn't the pinned one, or whose pin was lost: the user decides (Forget host key). */
+class HostKeyMismatch(message: String) : Exception(message)
 
 /**
  * Trust on first use: the first fingerprint seen for host:port is pinned; a different one is refused.
  * Pins are kept in [SecureStore] ("hostkeys"), since host:port names the user's servers.
+ * If the file can't be read, the servers known then are refused ([LOST]) until the user forgets their key.
  */
-class HostKeyStore(context: Context, private val store: SecureStore) {
-    private val pins: MutableMap<String, String> = load(context)
+class HostKeyStore internal constructor(private val pins: MutableMap<String, String>, private val write: (String) -> Unit) {
+    constructor(context: Context, store: SecureStore) : this(load(context, store), { store.write("hostkeys", it) })
 
-    private fun load(context: Context): MutableMap<String, String> {
-        store.read("hostkeys")?.let { raw ->
-            return runCatching { json.decodeFromString<Map<String, String>>(raw).toMutableMap() }.getOrDefault(mutableMapOf())
-        }
-        // Versions before 0.2 kept pins in plain SharedPreferences: move them over.
-        val old = context.getSharedPreferences("hostkeys", Context.MODE_PRIVATE)
-        val map = old.all.mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap().toMutableMap()
-        store.write("hostkeys", json.encodeToString(map as Map<String, String>))
-        old.edit().clear().apply()
-        return map
+    private fun save() = write(json.encodeToString(pins.toMap()))
+
+    /** Once the server list is loaded: lost pins are the [servers]' own; one added later is new, and pinned as usual. */
+    @Synchronized fun lostFor(servers: List<ServerConfig>) {
+        if (pins.remove(ANY) == null) return
+        servers.forEach { pins["${it.host}:${it.port}"] = LOST }
+        save()
     }
 
-    private fun save() = store.write("hostkeys", json.encodeToString(pins.toMap()))
-
-    @Synchronized fun pinned(host: String, port: Int): String? = pins["$host:$port"]
+    @Synchronized fun pinned(host: String, port: Int): String? = pins["$host:$port"] ?: pins[ANY]
     @Synchronized fun forget(host: String, port: Int) { pins.remove("$host:$port"); save() }
     @Synchronized private fun pin(key: String, fp: String) { pins[key] = fp; save() }
 
@@ -182,7 +178,8 @@ class HostKeyStore(context: Context, private val store: SecureStore) {
                 pin("$hostname:$port", fp)
                 return true
             }
-            if (old != fp) throw HostKeyMismatch("$hostname:$port", old, fp)
+            if (old == LOST) throw HostKeyMismatch("Saved host key lost. To trust the server's key now, Edit → Forget host key: $fp")
+            if (old != fp) throw HostKeyMismatch("Host key for $hostname:$port changed: pinned $old, got $fp")
             return true
         }
 
@@ -190,6 +187,32 @@ class HostKeyStore(context: Context, private val store: SecureStore) {
     }
 
     companion object {
+        /** Stands for a pin that couldn't be read; shown where the fingerprint would be. */
+        internal const val LOST = "lost (the saved pins couldn't be read)"
+        /** The key of a [LOST] that counts for every server, until [lostFor]. */
+        private const val ANY = "*"
+
+        private fun load(context: Context, store: SecureStore): MutableMap<String, String> {
+            val raw = store.read("hostkeys")
+            if (raw != null || "hostkeys" in store.unreadable.value) {
+                val pins = parse(raw)
+                // The unreadable file was moved aside: without this the next start would look like a first one.
+                if (ANY in pins) runCatching { store.write("hostkeys", json.encodeToString(pins.toMap())) }
+                return pins
+            }
+            // Versions before 0.2 kept pins in plain SharedPreferences: move them over.
+            val old = context.getSharedPreferences("hostkeys", Context.MODE_PRIVATE)
+            val map = old.all.mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap().toMutableMap()
+            store.write("hostkeys", json.encodeToString(map as Map<String, String>))
+            old.edit().clear().apply()
+            return map
+        }
+
+        /** The saved pins; null or damaged text counts as every pin lost, never as none. */
+        internal fun parse(raw: String?): MutableMap<String, String> =
+            raw?.let { runCatching { json.decodeFromString<Map<String, String>>(it).toMutableMap() }.getOrNull() }
+                ?: mutableMapOf(ANY to LOST)
+
         /** Same format as `ssh-keygen -lf`: SHA256:<base64, no padding>. */
         fun fingerprint(key: PublicKey): String {
             val blob = Buffer.PlainBuffer().putPublicKey(key).compactData

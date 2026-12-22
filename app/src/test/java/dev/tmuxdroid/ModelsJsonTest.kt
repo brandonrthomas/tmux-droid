@@ -110,6 +110,12 @@ class ModelsJsonTest {
 
     @Test fun `screen with a null prompt`() = assertNull(decode<Screen>("""{"pane":"%1","prompt":null}""").prompt)
 
+    @Test fun `screen input line`() {
+        assertNull(decode<Screen>("""{"pane":"%1"}""").input)  // older helpers: unknown
+        assertEquals("", decode<Screen>("""{"pane":"%1","input":""}""").input)
+        assertEquals("two\nlines", decode<Screen>("""{"pane":"%1","input":"two\nlines"}""").input)
+    }
+
     // ---- Msg / Hello ----
 
     @Test fun `message with a tool call`() {

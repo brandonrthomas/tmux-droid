@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.353
+▝▜██████▀  Fable 5.2 with high effort · Claude Ultra
+ ▝▝   ▝▝   ~/project · /rc
+
+
+❯ Reply with only the word ALPHA and nothing else.
+
+● ALPHA
+
+✻ Crunched for 1s · done 4:31 PM
+
+❯ Run the bash command sleep 25 and then reply with only the word ECHO.
+
+● Bash(sleep 25)
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Reply with only the word ALPHA and nothing else.
+
+● ALPHA
+
+✻ Crunched for 1s · done 4:31 PM
+
+❯ Run the bash command sleep 25 and then reply with only the word ECHO.
+
+● Summarized conversation
+    ⎿  Summarized 21 messages from this point
+       (ctrl+o to expand history)
+  ⎿  Referenced file note.txt
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Resume session
+
+  ⌕ type to search
+    project
+
+  No sessions in this project yet
+
+  ctrl+a to show all projects · ctrl+b to only show current branch · esc to close

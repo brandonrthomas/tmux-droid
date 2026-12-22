@@ -75,6 +75,15 @@ def ensure_test_session():
         tmux("new-session", "-d", "-s", "test", "-x", "80", "-y", "24")
 
 
+def wait_for_text(pane, text, timeout=10):
+    """Wait until the pane shows `text`: a fixed sleep is too short on a loaded machine."""
+    deadline = time.time() + timeout
+    while text not in tmux("capture-pane", "-p", "-t", pane):
+        if time.time() > deadline:
+            raise AssertionError(f"pane {pane} never showed {text!r}")
+        time.sleep(0.05)
+
+
 class AgentProcess:
     """Manages a tdroid-agent serve subprocess talking to the test server."""
 
@@ -205,7 +214,7 @@ class TestProtocol(unittest.TestCase):
         hello = json.loads(lines[0])
         self.assertEqual(hello["ev"], "hello")
         self.assertEqual(hello["agent"], "tdroid-agent")
-        self.assertEqual(hello["version"], "0.3.0")
+        self.assertEqual(hello["version"], "0.4.0")
         self.assertEqual(hello["proto"], 1)
         srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=io.StringIO())
         self.assertEqual(hello["ops"], list(srv._ops()))
@@ -549,6 +558,42 @@ class TestProtocol(unittest.TestCase):
         agent.send({"id": 3, "op": "split-pane", "pane": pane, "direction": "sideways"})
         self.assertFalse(json.loads(agent.read_until(lambda o: o.get("id") == 3, timeout=5)[-1])["ok"])
         agent.close()
+
+    def test_list_dirs_bad_name_and_hung_mount(self):
+        """A folder name that isn't UTF-8 is left out; a listing that hangs doesn't hold up a ping."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.mkdir(os.path.join(d, "good"))
+        os.mkdir(os.path.join(os.fsencode(d), b"bad\xff"))
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        hang, real = threading.Event(), os.scandir
+
+        def scandir(path):
+            hang.wait(10)
+            return real(path)
+
+        def reply(rid):
+            for _ in range(100):
+                for o in map(json.loads, list(out.lines)):
+                    if o.get("id") == rid:
+                        return o
+                time.sleep(0.05)
+        with mock.patch.object(tdroid_agent.os, "scandir", scandir):
+            for rid in range(1, 6):
+                srv._handle_request(json.dumps({"id": rid, "op": "list-dirs", "path": d}))
+            srv._handle_request(json.dumps({"id": 6, "op": "ping"}))
+            self.assertTrue(json.loads(out.lines[-1])["ok"])
+            self.assertIn("busy", reply(5)["error"])
+            hang.set()
+            self.assertEqual(reply(1)["dirs"], ["good"])
+            for rid in (2, 3, 4):
+                self.assertTrue(reply(rid)["ok"])
+        for _ in range(100):
+            if srv._file_reads == 0:
+                break
+            time.sleep(0.05)
+        self.assertEqual(srv._file_reads, 0)
 
     def test_list_dirs(self):
         """list-dirs: sorted subdirectories, hidden ones on request, capped, errors for non-dirs."""
@@ -937,6 +982,47 @@ class TestClaudeActivity(unittest.TestCase):
         self.assertEqual(len(evs), 1)
         self.assertGreaterEqual(evs[0]["activity"], before)
 
+    def test_file_rewritten_shorter_starts_over(self):
+        line = lambda uid, t: {"type": "user", "uuid": uid, "timestamp": t, "message": {"content": "hi"}}
+        for i in range(20):
+            self.append(line(f"x{i}", "2026-10-30T19:01:00Z"))
+        self.srv._check_claude_activity(emit=False)
+        with open(self.path, "w") as f:  # compacted: the same newest message, nothing new to see
+            f.write(json.dumps(line("x19", "2026-10-30T19:01:00Z")) + "\n")
+        self.srv._check_claude_activity()
+        self.assertEqual(self.out.events("activity"), [])
+        self.append(line("n1", "2026-10-30T19:05:00Z"))
+        self.srv._check_claude_activity()
+        self.assertEqual(len(self.out.events("activity")), 1)
+
+    def test_empty_file_waits_for_its_first_line(self):
+        """A pi file seen before its header was read as Claude's for good: its messages never counted."""
+        open(self.path, "w").close()
+        self.srv._check_claude_activity(emit=False)
+        self.append({"type": "session", "id": "s1", "version": 3, "cwd": "/p"})
+        self.append({"type": "message", "id": "e1", "parentId": None, "timestamp": "2026-10-30T19:05:00Z",
+                     "message": {"role": "user", "content": "hello"}})
+        self.srv._check_claude_activity()
+        self.assertEqual(len(self.out.events("activity")), 1)
+
+    def test_chat_attached_to_an_empty_file(self):
+        """The open pane's file, still empty or mid-header when attached: the chat stayed blank."""
+        for start in ("", '{"type": "sess'):
+            with self.subTest(start=start), mock.patch.object(tdroid_agent, "find_transcript", lambda sid: self.path):
+                tdroid_agent._normalizer_kind.pop(self.path, None)
+                with open(self.path, "w") as f:
+                    f.write(start)
+                self.srv._panes_cache = [{"id": "%1", "claude": {"sessionId": "s1", "transcript": True, "harness": "pi"}}]
+                self.srv._open_pane, self.srv._transcript_path = "%1", None
+                self.srv._attach_transcript()
+                self.srv._poll_transcript()
+                with open(self.path, "w") as f:
+                    f.write(json.dumps({"type": "session", "id": "s1", "version": 3, "cwd": "/p"}) + "\n")
+                    f.write(json.dumps({"type": "message", "id": "e1", "parentId": None, "timestamp": "2026-10-30T19:05:00Z",
+                                        "message": {"role": "user", "content": "hello"}}) + "\n")
+                self.srv._poll_transcript()
+                self.assertEqual([m["text"] for m in self.out.events("messages")[-1]["messages"]], ["hello"])
+
     def test_transcripts_of_gone_panes_are_dropped(self):
         self.srv._check_claude_activity(emit=False)
         self.assertIn(self.path, self.srv._transcripts._files)
@@ -951,11 +1037,11 @@ class TestSavedActivity(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         kill_test_server()
-        # A short cwd: in a checkout with a long path (a git worktree) the shell prompt wraps at 80
-        # columns, and bash's redraw on resize overwrites the row above it, which the resize test
-        # would see as a change.
-        tmux("new-session", "-d", "-s", "test", "-x", "80", "-y", "24", "-c", TEST_HOME)
-        time.sleep(0.3)
+        # A plain bash with a short prompt, waited for: the user's own login shell can take longer to
+        # start than any fixed sleep, and its prompt, drawn after the baseline, counted as a change. (A
+        # prompt that wraps at 80 columns is redrawn on resize, over the row above it: also a change.)
+        tmux("new-session", "-d", "-s", "test", "-x", "80", "-y", "24", "env PS1='ready> ' bash --norc --noprofile")
+        wait_for_text("test:0", "ready>")
 
     @classmethod
     def tearDownClass(cls):
@@ -974,7 +1060,7 @@ class TestSavedActivity(unittest.TestCase):
         srv2, _ = self.new_server()
         self.assertEqual(srv2._pane_activity[pid], 12345)
         tmux("send-keys", "-t", pid, "echo changed", "Enter")
-        time.sleep(0.5)
+        wait_for_text(pid, "\nchanged\n")
         srv3, _ = self.new_server()
         self.assertNotIn(pid, srv3._pane_activity)  # falls back to tmux's window_activity
 
@@ -982,7 +1068,7 @@ class TestSavedActivity(unittest.TestCase):
         """A reflow from a resize (another client, a zoom) doesn't change the pane's signature."""
         pid = tmux("display-message", "-p", "-t", "test:0", "#{pane_id}").strip()
         tmux("send-keys", "-t", pid, "printf 'x%.0s' $(seq 150); echo", "Enter")
-        time.sleep(0.5)
+        wait_for_text(pid, "x\nready>")
         sw = tdroid_agent.UnreadSweeper()
         sw.sweep([pid])
         tmux("resize-window", "-t", "test:0", "-x", "120", "-y", "40")
@@ -992,7 +1078,7 @@ class TestSavedActivity(unittest.TestCase):
         finally:
             tmux("resize-window", "-t", "test:0", "-x", "80", "-y", "24")
         tmux("send-keys", "-t", pid, "echo new", "Enter")
-        time.sleep(0.5)
+        wait_for_text(pid, "\nnew\n")
         self.assertEqual([k for _, _, k in sw.sweep([pid])], ["change"])
 
     def test_shared_window_keeps_saved_time(self):
@@ -1004,7 +1090,7 @@ class TestSavedActivity(unittest.TestCase):
         tmux("split-window", "-t", pid)
         try:
             tmux("send-keys", "-t", pid, "echo changed again", "Enter")
-            time.sleep(0.5)
+            wait_for_text(pid, "\nchanged again\n")
             srv2 = tdroid_agent.Server(stdin=io.StringIO(), stdout=CaptureOut())
             srv2._panes_cache = tdroid_agent.list_panes()
             srv2._init_activity()
@@ -1147,6 +1233,46 @@ class TestPi(unittest.TestCase):
         info = tdroid_agent.find_pi_session(pid, [{"pid": pid, "harness": "pi", "sessionFile": old}])
         self.assertEqual(info["sessionId"], "old")
 
+    def test_two_pi_in_one_folder(self):
+        """Each keeps its own file, whichever wrote last."""
+        cwd = os.path.join(self.dir, "proj")
+        os.makedirs(cwd)
+        first, second = self.spawn(cwd), self.spawn(cwd)
+        start = {first: time.time() - 1000, second: time.time() - 500}
+        d = tdroid_agent.pi_session_dir(first)
+        os.makedirs(d)
+
+        def session(name, began, written=None):
+            path = os.path.join(d, name + ".jsonl")
+            stamp = datetime.datetime.fromtimestamp(began, datetime.timezone.utc).isoformat()
+            with open(path, "w") as f:
+                f.write(json.dumps({"type": "session", "id": name, "timestamp": stamp}) + "\n")
+            os.utime(path, (time.time(), written or time.time()))
+            return path
+
+        def shared(registry=()):
+            got = tdroid_agent.share_pi_files([first, second], registry)
+            return [os.path.basename(got[p])[:-6] if got.get(p) else None for p in (first, second)]
+        with mock.patch.object(tdroid_agent, "_proc_start_time", start.get):
+            self.assertEqual(shared(), [None, None])
+            a = session("a", start[first] + 10)
+            self.assertEqual(shared(), ["a", None])  # the second has no file yet
+            b = session("b", start[second] + 10)
+            for last in (a, b, a):
+                os.utime(last, (time.time() + 5, time.time() + 5 + (last == a)))
+                self.assertEqual(shared(), ["a", "b"])
+            os.remove(a)
+            a = session("a", start[second] + 5)  # both files began after both pi: a guess, but a steady one
+            for last in (a, b, a):
+                os.utime(last, (time.time() + 5, time.time() + 9))
+                os.utime(b if last == a else a, (time.time(), time.time()))
+                self.assertEqual(shared(), ["a", "b"])
+            os.utime(a, (1, 1))  # not written since either started
+            self.assertEqual(shared(), [None, "b"])
+            self.assertEqual(shared([{"pid": first, "sessionFile": b}]), [None, None])  # registered: not this function's
+            os.utime(a)
+            self.assertEqual(shared([{"pid": first, "sessionFile": b}]), [None, "a"])
+
     def test_pane_discovery(self):
         kill_test_server()
         cwd = os.path.join(self.dir, "proj")
@@ -1210,7 +1336,7 @@ class TestPiScreen(unittest.TestCase):
     """pi's menus and busy line, from screens of a real pi 1.0.4 (driven by a fake model server)."""
 
     def test_thinking_menu(self):
-        p = tdroid_agent.parse_prompt(pi_screen("thinking"))
+        p = tdroid_agent.parse_prompt(pi_screen("thinking"), "pi")
         self.assertEqual(p["question"], "Thinking Level")
         self.assertEqual(p["detail"], "Shift+Tab cycles thinking levels in-session")
         self.assertEqual([o["label"].split(" — ")[0] for o in p["options"]], ["off", "minimal", "low", "medium", "high"])
@@ -1222,21 +1348,21 @@ class TestPiScreen(unittest.TestCase):
         self.assertEqual(tdroid_agent.classify_screen_state(pi_screen("thinking"), "pi"), "waiting")
 
     def test_scrolling_settings_list(self):
-        p = tdroid_agent.parse_prompt(pi_screen("settings"))
+        p = tdroid_agent.parse_prompt(pi_screen("settings"), "pi")
         self.assertEqual(len(p["options"]), 10)  # the visible page, not "(1/32)"
         self.assertEqual(p["options"][0]["label"], "Auto-compact — true")
         self.assertTrue(p["options"][0]["selected"])
 
     def test_single_item_lists(self):
         for name in ("model", "scoped-models"):
-            p = tdroid_agent.parse_prompt(pi_screen(name))
+            p = tdroid_agent.parse_prompt(pi_screen(name), "pi")
             self.assertEqual([o["label"] for o in p["options"]], ["fake-1 [fake] · default" if name == "model" else "fake-1 [fake]"])
 
     def test_status_and_state(self):
         self.assertEqual(tdroid_agent.parse_status(pi_screen("working")), "Working")
         self.assertEqual(tdroid_agent.classify_screen_state(pi_screen("working"), "pi"), "working")
         self.assertIsNone(tdroid_agent.parse_status(pi_screen("idle")))
-        self.assertIsNone(tdroid_agent.parse_prompt(pi_screen("idle")))
+        self.assertIsNone(tdroid_agent.parse_prompt(pi_screen("idle"), "pi"))
         self.assertEqual(tdroid_agent.classify_screen_state(pi_screen("idle"), "pi"), "idle")
         compacting = pi_screen("working").replace("⠹ Working", "⠋ Compacting context... (Esc to cancel)")
         self.assertEqual(tdroid_agent.parse_status(compacting), "Compacting context... (Esc to cancel)")
@@ -1270,7 +1396,7 @@ class TestPiScreen(unittest.TestCase):
         self.assertIsNone(tdroid_agent.parse_status("• Working (3s • esc to interrupt)", "claude"))
 
     def test_arrow_in_output_is_not_a_menu(self):
-        self.assertIsNone(tdroid_agent.parse_prompt("→ step one\n  step two\n\nall done\n"))
+        self.assertIsNone(tdroid_agent.parse_prompt("→ step one\n  step two\n\nall done\n", "pi"))
 
 
 CODEX_WORKING = """› Run the shell command 'sleep 6 && echo done' and tell me its output.
@@ -1403,9 +1529,9 @@ class TestCodex(unittest.TestCase):
     def test_codex_screens(self):
         self.assertEqual(tdroid_agent.parse_status(CODEX_WORKING), "Working (3s • esc to interrupt)")
         self.assertEqual(tdroid_agent.classify_screen_state(CODEX_WORKING, "codex"), "working")
-        p = tdroid_agent.parse_prompt(CODEX_MODEL_MENU)
+        p = tdroid_agent.parse_prompt(CODEX_MODEL_MENU, "codex")
         self.assertEqual(p["question"], "Select Model and Effort")
-        self.assertEqual([o["key"] for o in p["options"]], ["1", "2", "3", "4"])
+        self.assertEqual([o["key"] for o in p["options"]], ["1", "2", "3", "4", "Esc"])  # Esc: its "esc back"
         self.assertTrue(p["options"][3]["selected"])
         self.assertEqual(p["options"][0]["keys"], ["Up", "Up", "Up", "Enter"])
         self.assertEqual(p["options"][3]["label"], "GPT-5.6-Luna (current) — Older fast and efficient model.")
@@ -1607,7 +1733,7 @@ class TestCodexSessions(unittest.TestCase):
         tdroid_agent.SESSION_FILES.pop("thread-0001", None)
 
     def test_approval_card(self):
-        p = tdroid_agent.parse_prompt(codex_fixture("approval.txt"))
+        p = tdroid_agent.parse_prompt(codex_fixture("approval.txt"), "codex")
         self.assertEqual(p["question"], "Would you like to run the following command?")
         self.assertEqual(p["detail"], "$ touch /var/tmp/cx-approval-test.txt\n"  # the command first: the card shows 3 rows
                          "Environment: local\n"
@@ -1625,6 +1751,21 @@ class TestCodexSessions(unittest.TestCase):
         self.assertEqual((plain[start].strip(), texts), ("• Queued follow-up inputs", ["QUEUED please say bye"]))
         self.assertEqual(tdroid_agent.codex_pending(codex_fixture("intro.txt").split("\n"))[1], [])
 
+    def test_turn_end_changes_the_screen_key(self):
+        """Codex often finishes drawing before it writes task_complete: the screen text doesn't change,
+        but the live block must go, so the turn's end alone makes a new screen event (2026-12-20)."""
+        path = os.path.join(self.dir, "rollout-2026-12-20T16-00-00-t1.jsonl")
+        with open(path, "w") as f:
+            f.write(codex_line("session_meta", {"id": "t1", "cwd": "/p"}))
+            f.write(codex_line("event", {"type": "task_started"}))
+            f.write(codex_user("u1", "hi"))
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=CaptureOut())
+        srv._transcript_path, srv._transcript_norm = path, tdroid_agent.CodexNormalizer(path)
+        snap = {"text": "• Done.\n\n› ", "prompt": None}
+        with mock.patch.object(tdroid_agent, "codex_turn_open", side_effect=[True, False]):
+            busy, idle = srv._screen_key("%1", snap), srv._screen_key("%1", snap)
+        self.assertNotEqual(busy, idle)
+
     def test_live_block(self):
         """The reply being streamed: from below your message down to the input box."""
         user = ("Write a plain-text poem about terminals: 30 short numbered lines, then a one-paragraph prose "
@@ -1637,7 +1778,8 @@ class TestCodexSessions(unittest.TestCase):
         self.assertEqual(rows, "• I’ll run the command and report its output.")  # stops at the Working row
 
     def test_live_block_anchor(self):
-        """The echo found by its start, however it wrapped; an image on its own; a newer message."""
+        """The echo found by its start, however it wrapped; an image on its own; a newer message (one the
+        session file doesn't have yet, below the one it has: the block starts under it)."""
         screen = ("› What does the settings page do?\n\n• It lists the account options.\n\n"
                   "› Fix the crash in\n  /home/user/project/src/very/long/path/to/settings_page_controller.ts please\n\n"
                   "• Looking at the controller.\n\n• Working (3s • esc to interrupt)\n\n› Ask Codex to do anything\n")
@@ -1645,7 +1787,7 @@ class TestCodexSessions(unittest.TestCase):
         self.assertEqual(tdroid_agent.codex_live_block(screen, user), "• Looking at the controller.")
         image_only = "› hi\n\n• hello\n\n› [Image #1]\n\n• That is a red square.\n\n› Ask Codex to do anything\n"
         self.assertEqual(tdroid_agent.codex_live_block(image_only, ""), "• That is a red square.")
-        self.assertEqual(tdroid_agent.codex_live_block(image_only, "hi"), "• hello\n\n› [Image #1]\n\n• That is a red square.")
+        self.assertEqual(tdroid_agent.codex_live_block(image_only, "hi"), "• That is a red square.")
 
     def test_live_block_markdown_echo(self):
         """Codex draws your message's markdown styled, without its markers: the echo is still found,
@@ -1754,6 +1896,22 @@ class TestCodexSessions(unittest.TestCase):
         self.assertEqual([(m["kind"], m["text"] or m["tool"]["output"]) for m in msgs],
                          [("text", "run it"), ("tool", "done\n"), ("notice", "Interrupted"), ("tool", "a.txt\n")])
 
+    def test_rerun_of_an_aborted_command(self):
+        """The same command again after an abort with no completion: the new run's card gets the result."""
+        def script(call):
+            return codex_line("response_item", {"type": "custom_tool_call", "status": "completed", "call_id": call, "name": "exec",
+                                                "input": 'text(await tools.exec_command({cmd:"npm test"}))\n'})
+        path = self.write("rollout-x-thread-0001.jsonl", "thread-0001", [
+            codex_user("u1", "test it"), script("call_1"),
+            codex_line("response_item", {"type": "custom_tool_call_output", "call_id": "call_1", "output": "aborted by user after 7.8s"}),
+            codex_line("event", {"type": "turn_aborted", "turn_id": "t1", "reason": "interrupted"}),
+            codex_user("u2", "again"), script("call_2"),
+            codex_line("item", {"type": "CommandExecution", "id": "exec-2", "command": ["/bin/bash", "-lc", "npm test"],
+                                "status": "completed", "aggregated_output": "ok\n", "exit_code": 0})])
+        msgs, _ = tdroid_agent.normalizer_for(path).read_tail(50)
+        self.assertEqual([(m["tool"]["output"], m["tool"]["error"]) for m in msgs if m["tool"]],
+                         [("aborted by user after 7.8s", True), ("ok\n", False)])
+
     def test_yielded_script_still_running(self):
         """A steer (or yield_time_ms) makes the exec script yield: "Script running with cell ID 4 …" is
         no result, the card stays running until its CommandExecution (seen: ✗ right after a steer)."""
@@ -1824,11 +1982,11 @@ class TestCodexSessions(unittest.TestCase):
         box = max(i for i, l in enumerate(intro) if l.startswith("› "))
         menu = intro[:box] + ["  Select Model and Effort", "", "› 1. GPT-6-Astra (current)  Frontier", "  2. GPT-6-Luna  Fast",
                               "", "  enter select · esc back"]
-        self.assertEqual(tdroid_agent.parse_prompt("\n".join(menu))["question"], "Select Model and Effort")
+        self.assertEqual(tdroid_agent.parse_prompt("\n".join(menu), "codex")["question"], "Select Model and Effort")
         approval = codex_fixture("approval.txt").split("\n")
         reason = next(i for i, l in enumerate(approval) if l.strip().startswith("Reason:"))
         tall = approval[:reason + 1] + ["  " + "more reason text " * 5] * 8 + approval[reason + 1:]
-        p = tdroid_agent.parse_prompt("\n".join(tall))
+        p = tdroid_agent.parse_prompt("\n".join(tall), "codex")
         self.assertEqual(p["question"], "Would you like to run the following command?")
         self.assertLessEqual(len(p["detail"].split("\n")), 12)
 
@@ -1841,6 +1999,18 @@ class TestCodexSessions(unittest.TestCase):
         self.assertTrue(tdroid_agent.codex_turn_open(path))
         with open(path, "a") as f:
             f.write(codex_line("event", {"type": "task_complete", "turn_id": "t1"}))
+        self.assertFalse(tdroid_agent.codex_turn_open(path))
+
+    def test_turn_ends_with_its_final_answer(self):
+        """codex-cli 0.179 writes task_complete about 0.2 s after the final answer, which the chat shows at once:
+        the turn ends with that answer (the live bubble showed the reply twice meanwhile); commentary doesn't."""
+        say = lambda phase: codex_line("item", {"type": "AgentMessage", "id": "m-" + phase, "phase": phase,
+                                                "content": [{"type": "Text", "text": phase}]})
+        path = self.write("rollout-y-thread-0002.jsonl", "thread-0002", [
+            codex_line("event", {"type": "task_started", "turn_id": "t1"}), say("commentary")])
+        self.assertTrue(tdroid_agent.codex_turn_open(path))
+        with open(path, "a") as f:
+            f.write(say("final_answer"))
         self.assertFalse(tdroid_agent.codex_turn_open(path))
 
     def test_intro_status_with_a_wrapped_draft(self):
@@ -1982,7 +2152,7 @@ class TestCodex177(unittest.TestCase):
         intro = codex_fixture("intro-0.177.txt")
         self.assertEqual(tdroid_agent.parse_intro(intro, "codex"),
                          {"agent": "Codex", "version": "0.177.4", "details": ["/home/user/project"], "status": ["GPT-6.3-Astra low"]})
-        p = tdroid_agent.parse_prompt(codex_fixture("approval-0.177.txt"))
+        p = tdroid_agent.parse_prompt(codex_fixture("approval-0.177.txt"), "codex")
         self.assertEqual((p["question"], p["detail"].split("\n")[0]), ("Would you like to run the following command?", "$ touch touched.txt"))
         self.assertEqual([o["keys"] for o in p["options"]], [["Enter"], ["Down", "Enter"], ["Down", "Down", "Enter"]])
         steer = codex_fixture("steer-0.177.txt")
@@ -2471,6 +2641,17 @@ class TestAgy(unittest.TestCase):
         self.assertEqual([o["selected"] for o in p["options"]], [False] * 3 + [True, False])
         self.assertEqual((p["options"][3]["description"], p["options"][4]["keys"]), ("(5m ago)", ["Down", "Enter"]))
 
+    def test_rewind_chat_only_picker(self):
+        """agy 1.6.1's Esc Esc picker has a subtitle under its title, a blank row above the list: the title is
+        the question (it read the subtitle as the question and the title as the detail)."""
+        p = tdroid_agent.parse_prompt(agy_fixture("rewind-chat-1.6.1.txt"), "agy")
+        self.assertEqual((p["question"], p["detail"]),
+                         ("Rewind Conversation (chat only)", "Workspace and artifact files are left untouched."))
+        self.assertEqual([o["label"] for o in p["options"]][::4], ["Reply with just the word apple.", "(current)"])
+        # a question right on its list is still the question
+        p = tdroid_agent.parse_prompt(agy_fixture("approval.txt"), "agy")
+        self.assertEqual(p["question"], "Run this command?")
+
     def test_tool_cards(self):
         """write_file / edit_file are Write / Edit cards by path; run_command's CommandLine becomes command
         (not both); a non-zero exit code is an error (agy has no error status for it)."""
@@ -2650,6 +2831,172 @@ class TestRewind(unittest.TestCase):
         self.assertEqual([m["kind"] for m in msgs], ["text", "tool", "tool", "text"])
         self.assertEqual([m["tool"]["output"] for m in msgs if m["kind"] == "tool"], ["ok", "ok"])
         self.assertFalse(norm.branched)
+
+    def parallel(self, *results):
+        """u0, a0, u1, then one reply (message id m1): a text, three calls; their results in the order given,
+        the reply hanging off the last."""
+        out = [self.line("u0", None, "user", "before"), self.line("a0", "u0", "assistant", "ok"),
+               self.line("u1", "a0", "user", "go")]
+        blocks = [("m", "u1", {"type": "text", "text": "looking"})] + [
+            (f"t{i}", "m" if i == 1 else f"t{i - 1}", {"type": "tool_use", "id": f"x{i}", "name": "Bash", "input": {"command": f"c{i}"}})
+            for i in (1, 2, 3)]
+        for uid, parent, block in blocks:
+            out.append(json.dumps({"type": "assistant", "uuid": uid, "parentUuid": parent,
+                                   "message": {"id": "m1", "role": "assistant", "content": [block]}}) + "\n")
+        for i in results:
+            out.append(json.dumps({"type": "user", "uuid": f"r{i}", "parentUuid": f"t{i}", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"x{i}", "content": f"out{i}"}]}}) + "\n")
+        return out + [self.line("a1", f"r{results[-1]}", "assistant", "done")]
+
+    def shown(self, msgs):
+        return [m["text"] or (m["tool"]["summary"], m["tool"]["output"]) for m in msgs]
+
+    def test_parallel_results_out_of_order_keep_their_cards(self):
+        """The reply hangs off the result written last, whichever call that was: the calls after that one
+        aren't its ancestors (121 of 14,801 cards were missing)."""
+        cards = [("c1", "out1"), ("c2", "out2"), ("c3", "out3")]
+        for order in ((3, 2, 1), (1, 3, 2), (2, 3, 1), (1, 2, 3)):
+            with self.subTest(order=order):
+                lines = self.parallel(*order)
+                with open(self.path, "w") as f:
+                    f.writelines(lines[:4])
+                norm = tdroid_agent.normalizer_for(self.path)
+                live, off = norm.read_tail(50)
+                with open(self.path, "a") as f:
+                    f.writelines(lines[4:])
+                new, _, _ = norm.read_forward_from(off)
+                self.assertFalse(norm.branched)
+                want = ["before", "ok", "go", "looking"] + cards + ["done"]
+                self.assertEqual(self.shown(live + new), want)
+                self.assertEqual(self.shown(tdroid_agent.normalizer_for(self.path).read_tail(50)[0]), want)
+                msgs, more = tdroid_agent.normalizer_for(self.path).read_before("a1", 3)
+                self.assertEqual((self.shown(msgs), more), (cards, True))
+                msgs, more = tdroid_agent.normalizer_for(self.path).read_before("x3", 2)
+                self.assertEqual((self.shown(msgs), more), (cards[:2], True))
+
+    def test_rewind_before_parallel_calls_hides_them_all(self):
+        with open(self.path, "w") as f:
+            f.writelines(self.parallel(3, 2, 1))
+        norm = tdroid_agent.normalizer_for(self.path)
+        norm.read_tail(50)
+        self.assertEqual(norm.rewind_to("go"), "go")  # seen on screen, nothing written yet
+        self.assertEqual(self.shown(norm.read_tail(50)[0]), ["before", "ok"])
+        with open(self.path, "a") as f:
+            f.write(self.line("u2", "a0", "user", "instead"))
+        self.assertEqual(self.shown(tdroid_agent.normalizer_for(self.path).read_tail(50)[0]), ["before", "ok", "instead"])
+        self.assertEqual(self.shown(tdroid_agent.normalizer_for(self.path).read_before("u2", 50)[0]), ["before", "ok"])
+
+    def test_parallel_calls_across_the_window_start(self):
+        """Paging through a long file, wherever a window starts inside a message, shows every card once."""
+        with open(self.path, "w") as f:
+            prev = None
+            for n in range(60):
+                calls = [(f"t{n}.{i}", f"x{n}.{i}") for i in range(3)]
+                f.write(self.line(f"u{n}", prev, "user", f"q{n} " + "y" * 700))
+                prev = f"u{n}"
+                for uid, tid in calls:
+                    f.write(json.dumps({"type": "assistant", "uuid": uid, "parentUuid": prev, "message": {"id": f"m{n}", "content": [
+                        {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": tid + " " + "x" * 900}}]}}) + "\n")
+                    prev = uid
+                for uid, tid in reversed(calls):
+                    f.write(json.dumps({"type": "user", "uuid": "r" + uid, "parentUuid": uid, "message": {"content": [
+                        {"type": "tool_result", "tool_use_id": tid, "content": "z" * 900}]}}) + "\n")
+                prev = f"rt{n}.0"
+        for page in (1, 7, 50):
+            msgs, _ = tdroid_agent.normalizer_for(self.path).read_tail(page)
+            more = True
+            while more:
+                older, more = tdroid_agent.normalizer_for(self.path).read_before(msgs[0]["uuid"], page)
+                msgs = older + msgs
+            self.assertEqual([m["uuid"] for m in msgs],
+                             [u for n in range(60) for u in (f"u{n}", f"x{n}.0", f"x{n}.1", f"x{n}.2")])
+
+    def test_replaced_file_reloads(self):
+        """Another file moved over it, no shorter: read from the old offset, its messages were lost."""
+        self.write_four()
+        norm = tdroid_agent.normalizer_for(self.path)
+        _, off = norm.read_tail(50)
+        norm.read_forward_from(off)
+        self.assertFalse(norm.branched)
+        with open(self.path + ".new", "w") as f:
+            f.write(self.line("n1", None, "user", "x" * off))
+        os.replace(self.path + ".new", self.path)
+        norm.read_forward_from(off)
+        self.assertTrue(norm.branched)
+
+    def write_four(self):
+        with open(self.path, "w") as f:
+            prev = None
+            for i, w in enumerate(["ALPHA", "BRAVO", "CHARLIE"]):
+                f.write(self.line(f"u{i}", prev, "user", f"Reply with only the word {w}."))
+                f.write(self.line(f"a{i}", f"u{i}", "assistant", w))
+                prev = f"a{i}"
+
+    def test_rewind_seen_on_screen(self):
+        """Claude's rewind writes nothing: the screen says which message it went back to (its text in the
+        input line). The branch ends at that message's parent until a newer entry is written."""
+        self.write_four()
+        norm = tdroid_agent.normalizer_for(self.path)
+        _, off = norm.read_tail(50)
+        self.assertIsNone(norm.rewind_to("Reply with only the word DELTA."))  # no such message
+        self.assertIsNone(norm.rewind_to(""))
+        # as Claude wraps it in its input box: spaces don't count
+        self.assertEqual(norm.rewind_to("Reply with only the\nword BRAVO."), "Reply with only the word BRAVO.")
+        self.assertEqual(norm.head, ("a2", "a0"))
+        msgs, _ = norm.read_tail(50)
+        self.assertEqual([m["text"] for m in msgs], ["Reply with only the word ALPHA.", "ALPHA"])
+        self.assertEqual(norm.rewind_to("Reply with only the word ALPHA."), "Reply with only the word ALPHA.")
+        self.assertEqual(norm.head, ("a2", ""))  # the first message: nothing left
+        self.assertEqual(norm.read_tail(50)[0], [])
+        self.assertIsNone(norm.rewind_to("Reply with only the word CHARLIE."))  # cut away already
+        # the next entry: the follower reloads, and the branch is the file's again
+        with open(self.path, "a") as f:
+            f.write(self.line("u9", None, "user", "Reply with only the word ECHO."))
+        norm.read_forward_from(off)
+        self.assertTrue(norm.branched)
+        fresh = tdroid_agent.normalizer_for(self.path)
+        fresh.head = norm.head  # a stale cut (its leaf is no longer the newest entry) is ignored
+        self.assertEqual([m["text"] for m in fresh.read_tail(50)[0]], ["Reply with only the word ECHO."])
+
+    def test_rewind_cut_beyond_the_tail_window(self):
+        """read_tail() reads back far enough to hold the cut, and read_before() pages under it."""
+        with open(self.path, "w") as f:
+            prev = None
+            for i in range(60):
+                f.write(self.line(f"u{i}", prev, "user", f"q{i}"))
+                f.write(self.line(f"a{i}", f"u{i}", "assistant", f"r{i} " + "x" * 2000))
+                prev = f"a{i}"
+        norm = tdroid_agent.normalizer_for(self.path)
+        norm.head = ("a59", "a2")
+        msgs, _ = norm.read_tail(50)
+        self.assertEqual([m["text"][:2] for m in msgs], ["q0", "r0", "q1", "r1", "q2", "r2"])
+        msgs, more = norm.read_before("u2", 2)
+        self.assertEqual(([m["text"][:2] for m in msgs], more), (["q1", "r1"], True))
+
+    def test_compact_boundary_from_an_older_message_branches(self):
+        """Rewind's "Summarize from here" writes a compact_boundary (no parentUuid; logicalParentUuid the
+        message before the one summarized from) and the summary: the live chat must drop the summarized
+        branch like a reload does. A plain /compact continues from the newest entry: no reload."""
+        self.write_four()
+        norm = tdroid_agent.normalizer_for(self.path)
+        _, off = norm.read_tail(50)
+
+        def boundary(uid, logical):
+            return json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": uid, "parentUuid": None,
+                               "logicalParentUuid": logical, "isMeta": False, "content": "Conversation compacted"}) + "\n"
+        with open(self.path, "a") as f:
+            f.write(boundary("b1", "a2"))
+        _, _, off = norm.read_forward_from(off)
+        self.assertFalse(norm.branched)
+        with open(self.path, "a") as f:
+            f.write(boundary("b2", "a0"))
+            f.write(json.dumps({"type": "user", "uuid": "s1", "parentUuid": "b2", "isCompactSummary": True,
+                                "message": {"role": "user", "content": "summary"}}) + "\n")
+        norm.read_forward_from(off)
+        self.assertTrue(norm.branched)
+        msgs, _ = tdroid_agent.normalizer_for(self.path).read_tail(50)
+        self.assertEqual([m["text"] for m in msgs],
+                         ["Reply with only the word ALPHA.", "ALPHA", "Conversation compacted"])
 
 
 class TestTranscriptNormalization(unittest.TestCase):
@@ -2834,7 +3181,7 @@ class TestTranscriptNormalization(unittest.TestCase):
              "message": {"content": "<system-reminder>Some system text</system-reminder>"}},
             {"type": "user", "uuid": "u5", "timestamp": "2026-10-30T10:00:01Z",
              "isSidechain": False,
-             "message": {"content": "<command-name>something</command-name>"}},
+             "message": {"content": "<command-name>/clear</command-name>"}},
             {"type": "user", "uuid": "u6", "timestamp": "2026-10-30T10:00:02Z",
              "isSidechain": False,
              "message": {"content": "<local-command-foo>bar</local-command-foo>"}},
@@ -2852,6 +3199,39 @@ class TestTranscriptNormalization(unittest.TestCase):
 
         self.assertEqual(len(all_msgs), 1)
         self.assertEqual(all_msgs[0]["text"], "Real user message")
+
+    def test_slash_command_shows_as_typed(self):
+        """A typed /command is the user's message: its name and arguments, not the tags."""
+        path = self._write_fixture([
+            {"type": "user", "uuid": "c1", "timestamp": "2026-12-20T21:56:33Z", "isSidechain": False,
+             "message": {"content": "<command-message>vibe-code-auditor</command-message>\n<command-name>/vibe-code-auditor</command-name>"}},
+            {"type": "user", "uuid": "c2", "timestamp": "2026-12-20T21:56:33Z", "isSidechain": False, "isMeta": True,
+             "message": {"content": [{"type": "text", "text": "Base directory for this skill: …"}]}},
+            {"type": "user", "uuid": "c3", "timestamp": "2026-12-20T21:57:00Z", "isSidechain": False,
+             "message": {"content": [{"type": "text", "text": "<command-message>review</command-message><command-name>/review</command-name><command-args> src/a.py </command-args>"}]}},
+        ])
+        norm = tdroid_agent.TranscriptNormalizer(path)
+        msgs = []
+        with open(path) as f:
+            for line in f:
+                msgs.extend(norm.normalize_line(line)[0])
+        self.assertEqual([(m["uuid"], m["text"]) for m in msgs], [("c1", "/vibe-code-auditor"), ("c3", "/review src/a.py")])
+
+    def test_quoted_command_tags_are_not_a_command(self):
+        """Only a record that is a command counts; a prompt that quotes one keeps its words."""
+        quoted = ["why does <command-name>/foo</command-name> show?", "<command-name>/foo</command-name> shows, why?",
+                  "<command-name>/foo</command-name>" * 30 + " x", "why does <bash-input>ls</bash-input> show?"]
+        records = {"<command-name>/model</command-name>\n            <command-message>model</command-message>\n"
+                   "            <command-args>opus</command-args>": "/model opus",
+                   "<command-message>ask</command-message>\n<command-name>/ask</command-name>\n"
+                   "<command-args>what is <command-name>/foo</command-name>?</command-args>": "/ask what is <command-name>/foo</command-name>?"}
+        hidden = ["<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"]
+        n = tdroid_agent.TranscriptNormalizer("/nonexistent")
+        for text, want in [(q, [q]) for q in quoted] + [(r, [w]) for r, w in records.items()] + [(h, []) for h in hidden]:
+            for content in (text, [{"type": "text", "text": text}]):
+                with self.subTest(content=content):
+                    msgs, _ = n.normalize_line(json.dumps({"type": "user", "uuid": "u1", "message": {"content": content}}))
+                    self.assertEqual([m["text"] for m in msgs], want)
 
     def test_isMeta_filtered(self):
         """isMeta: true user lines are filtered."""
@@ -3373,6 +3753,10 @@ class TestClaudeDiscovery(unittest.TestCase):
         self.assertEqual(tdroid_agent.find_transcript("sess-old"), old)
         self.assertEqual((b["sessionId"], b["state"]), ("sess-new", "working"))  # no screen: the record's status
         self.assertEqual(a["state"], "idle")
+        # a branch's file can end with the original's title: a name the user gave comes from the record
+        for source, name in (("user", "Old talk (branch)"), ("auto", "Old talk")):
+            self.record(home, first, "sess-old", cwd, name="Old talk (branch)", nameSource=source)
+            self.assertEqual(tdroid_agent.find_claude_session(None, first, cwd, registry=[])["name"], name)
         self.record(home, first, "sess-cleared", cwd)  # /clear: a new id before its file exists
         a = tdroid_agent.find_claude_session(None, first, cwd, registry=[])
         self.assertEqual((a["sessionId"], a["transcript"], a["name"]), ("sess-cleared", False, None))
@@ -3800,6 +4184,67 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(tdroid_agent.search_transcript(agy, "lakes")[0], 1)
 
 
+    def test_search_escaped_and_accented_text(self):
+        """The byte check runs on the raw JSON, where a quote, a backslash or & may be escaped and only
+        ASCII letters fold."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "c.jsonl")
+        texts = ['set foo="bar" now', r"open C:\dir\file", "À L’ÉCOLE", "make && make install", "a/b", "ПРИВЕТ"]
+        for ascii_only in (False, True):
+            with open(path, "w") as f:
+                for i, t in enumerate(texts):
+                    f.write(json.dumps({"type": "user", "uuid": f"u{i}", "message": {"content": t}}, ensure_ascii=ascii_only)
+                            .replace("&", "\\u0026").replace("/", "\\/") + "\n")
+                f.write(json.dumps({"type": "user", "uuid": "b", "message": {"content": "<bash-input>ls -a</bash-input>"}}) + "\n")
+            for query, want in (('bar"', 0), (r"c:\dir", 1), ("école", 2), ("&&", 3), ("make &&", 3), ("a/b", 4), ("привет", 5)):
+                with self.subTest(query=query, ascii_only=ascii_only):
+                    n, snips = tdroid_agent.search_transcript(path, query)
+                    self.assertEqual((n, snips[0]["text"]), (1, texts[want]))
+            self.assertEqual(tdroid_agent.search_transcript(path, "! ls")[0], 1)  # shown as "! ls -a"
+            self.assertEqual(tdroid_agent.search_transcript(path, "u0026")[0], 0)
+
+    def test_search_applies_a_rewind_seen_on_screen(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        claude, agy = os.path.join(d, "c.jsonl"), os.path.join(d, "transcript_full.jsonl")
+        with open(claude, "w") as f:
+            for uid, parent, text in (("u1", None, "a fig"), ("u2", "u1", "a plum"), ("u3", "u2", "a fig and a plum")):
+                f.write(json.dumps({"type": "user", "uuid": uid, "parentUuid": parent, "message": {"content": text}}) + "\n")
+        steps = [agy_step(0, "USER_INPUT", source="USER", content="<USER_REQUEST>\na fig\n</USER_REQUEST>"),
+                 agy_step(1, "PLANNER_RESPONSE", content="A plum.")]
+        with open(agy, "w") as f:
+            f.writelines(steps)
+        ids = [tdroid_agent.agy_uid(json.loads(l)) for l in steps]
+        with mock.patch.object(tdroid_agent, "REWIND_FILE", os.path.join(d, "rewind.json")):
+            self.assertEqual(tdroid_agent.search_transcript(claude, "plum")[0], 2)
+            self.assertEqual(tdroid_agent.search_transcript(agy, "plum")[0], 1)
+            tdroid_agent.save_rewind_head(claude, ("u3", "u1"))
+            tdroid_agent.save_rewind_head(agy, (ids[1], ids[0]))
+            for path in (claude, agy):
+                self.assertEqual(tdroid_agent.search_transcript(path, "plum")[0], 0)
+                self.assertEqual(tdroid_agent.search_transcript(path, "fig")[0], 1)
+            with open(claude, "a") as f:  # a newer entry ends the cut
+                f.write(json.dumps({"type": "user", "uuid": "u4", "parentUuid": "u3", "message": {"content": "pear"}}) + "\n")
+            self.assertEqual(tdroid_agent.search_transcript(claude, "plum")[0], 2)
+
+    def test_search_finds_a_parallel_call_s_text(self):
+        """A text block written after a call the reply doesn't descend from is on the branch too."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "c.jsonl")
+        use = lambda i: [{"type": "tool_use", "id": i, "name": "Bash", "input": {}}]
+        res = lambda i: [{"type": "tool_result", "tool_use_id": i, "content": "ok"}]
+        with open(path, "w") as f:
+            for uid, parent, role, mid, content in (
+                    ("u1", None, "user", None, "go"), ("t1", "u1", "assistant", "m1", use("x1")),
+                    ("p1", "t1", "assistant", "m1", [{"type": "text", "text": "and the quince"}]),
+                    ("t2", "p1", "assistant", "m1", use("x2")), ("r2", "t2", "user", None, res("x2")),
+                    ("r1", "t1", "user", None, res("x1")), ("a1", "r1", "assistant", "m2", [{"type": "text", "text": "done"}])):
+                f.write(json.dumps({"type": role, "uuid": uid, "parentUuid": parent, "message": {"id": mid, "content": content}}) + "\n")
+        self.assertEqual(tdroid_agent.search_transcript(path, "quince")[0], 1)
+
+
 class TestIdleWatchdog(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -3838,6 +4283,44 @@ class TestIdleWatchdog(unittest.TestCase):
         finally:
             p.stdin.close()
             p.wait(timeout=10)
+
+    def test_makes_way_for_an_updated_helper(self):
+        """A replaced install (a new copy, or its symlink made again) ends it, so the app reconnects to the new
+        one; an edit of the symlink's target doesn't, nor does an update while it is in use."""
+        with tempfile.TemporaryDirectory() as d:
+            target, link, copy = (os.path.join(d, n) for n in ("target.py", "link", "copy"))
+            shutil.copy(AGENT_SCRIPT, target)
+            shutil.copy(AGENT_SCRIPT, copy)
+            os.symlink(target, link)
+            env = dict(os.environ, TDROID_TMUX_SOCKET=SOCKET_NAME, TDROID_STATE_DIR=os.path.join(d, "state"))
+            ps = [subprocess.Popen([sys.executable, f, "serve"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, env=env, text=True) for f in (link, copy, link)]
+            linked, copied, used = ps
+            try:
+                time.sleep(1)
+                with open(target, "a") as f:
+                    f.write("# edited\n")
+                for _ in range(11):
+                    time.sleep(1)
+                    for p in ps:
+                        p.stdin.write('{"id": 1, "op": "ping"}\n')
+                        p.stdin.flush()
+                self.assertEqual([p.poll() for p in ps], [None] * 3)  # an edit, and nothing installed
+                os.symlink(target, link + ".new")
+                os.replace(link + ".new", link)
+                shutil.copy(AGENT_SCRIPT, copy + ".new")
+                os.replace(copy + ".new", copy)
+                for _ in range(8):
+                    used.stdin.write('{"id": 2, "op": "sessions"}\n')
+                    used.stdin.flush()
+                    time.sleep(1)
+                self.assertEqual([linked.wait(timeout=5), copied.wait(timeout=5), used.poll()], [0, 0, None])
+                self.assertEqual(used.wait(timeout=15), 0)  # once it is left alone
+            finally:
+                for p in ps:
+                    p.kill()
+                    p.stdin.close()
+                    p.wait()
 
 
 class TestModeOp(unittest.TestCase):
@@ -4117,6 +4600,77 @@ class TestQueuedMessages(unittest.TestCase):
         srv._emit_queued()
         self.assertEqual(out.events("queued")[-1]["messages"], ["(queued message)"])
 
+    def test_codex_shaded_composer_without_rules(self):
+        """Codex 0.179 on a terminal whose background it knows: a shaded block, no ─ rules. Its input line was
+        never read there: text a rewind put back showed nowhere in the chat view."""
+        shade, w = "\x1b[38;5;250m\x1b[48;5;234m", 60
+        def screen(*rows, dim=""):
+            first = f"\x1b[1m›\x1b[0m{shade} {dim}" + rows[0].ljust(w - 2)
+            return "\n".join(["• Conversation reverted to this point.", "", shade + " " * w, first] + [("  " + r if r else "").ljust(w) for r in rows[1:]]
+                             + [" " * w, "\x1b[39m\x1b[49m  \x1b[38;5;223mGPT-6.3-Astra xhigh\x1b[38;5;243m · \x1b[38;5;151m~/proj\x1b[39m",
+                                "  ← for agents · ? for shortcuts", ""])
+        f = lambda *a, **k: tdroid_agent.parse_input(screen(*a, **k), "codex")
+        self.assertEqual(f("Ask Codex to do anything", dim="\x1b[2m"), "")
+        self.assertEqual(f("Some new placeholder", dim="\x1b[2m"), "")
+        self.assertEqual(f("helium should be codex"), "helium should be codex")  # its text is a grey too
+        self.assertEqual(f("this sentence is long enough that it has to wrap on to", "a second row"),
+                         "this sentence is long enough that it has to wrap on to a second row")
+        self.assertEqual(f("first part", "", "second part"), "first part\n\nsecond part")
+        self.assertEqual(tdroid_agent.classify_screen_state(tdroid_agent.ANSI_RE.sub("", screen("a draft")), "codex"), "idle")
+
+    def test_several_queued_commands(self):
+        """Claude puts its "Queued" row under the last one only: all showed as "(queued message)"."""
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        srv._open_pane = "%1"
+        srv._transcript_norm = tdroid_agent.TranscriptNormalizer("/nonexistent")
+        def shown(screen, queued):
+            srv._claude_screen_queue = tdroid_agent.claude_pending(screen.split("\n"))
+            srv._transcript_norm.queued = queued
+            srv._queued_sent = None
+            srv._emit_queued()
+            return out.events("queued")[-1]["messages"]
+        two = "❯ /clat recv\n\n❯ /clat mode auto\n  now please\n  ⎿  Queued · ctrl+x ctrl+s to send now\n\n✢ Marinating… (1h 11m)\n"
+        self.assertEqual(shown("  ⎿  Running in the background\n\n" + two, [None, None]), ["/clat recv", "/clat mode auto"])
+        # a delivered message right above looks the same: matched from the newest up
+        self.assertEqual(shown("❯ delivered\n\n" + two, [None, "typed text"]), ["/clat recv", "typed text"])
+        self.assertEqual(shown(two, [None, None, None]), ["(queued message)", "/clat recv", "/clat mode auto"])
+
+    def test_claudes_own_notices_are_not_queued_messages(self):
+        """Claude queues its notices with the user's messages: they showed as "Queued" bubbles."""
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        srv._open_pane = "%1"
+        n = srv._transcript_norm = tdroid_agent.TranscriptNormalizer("/nonexistent")
+        n._queue_op("enqueue", "<task-notification>\n<summary>1 watch paused</summary>\n</task-notification>")
+        n._queue_op("enqueue", "fix the axis note")
+        srv._emit_queued()
+        self.assertEqual(out.events("queued")[-1]["messages"], ["fix the axis note"])
+        n._queue_op("dequeue", None)  # Claude takes the user's message first, though the notice is older
+        srv._emit_queued()
+        self.assertEqual(out.events("queued")[-1]["messages"], [])
+
+    def test_delivered_or_taken_back_is_not_queued(self):
+        n = tdroid_agent.TranscriptNormalizer("/nonexistent")
+        for m in ("one", "two", "three"):
+            n._queue_op("enqueue", m)
+        n.normalize_line(json.dumps({"type": "user", "uuid": "u1", "promptSource": "queued", "message": {"role": "user", "content": "two"}}))
+        self.assertEqual(n.queued, ["one", "three"])
+        n._queue_op("popAll", "one\nthree")  # ↑ in Claude: back in the input box
+        self.assertEqual(n.queued, [])
+
+    def test_typed_bash_command_and_its_output(self):
+        """`! cmd` in Claude: its <bash-input> and <bash-stdout> tags showed in the chat."""
+        n = tdroid_agent.TranscriptNormalizer("/nonexistent")
+        def one(text):
+            return n.normalize_line(json.dumps({"type": "user", "uuid": "u1", "message": {"role": "user", "content": text}}))[0][0]
+        m = one("<bash-input> ls -a</bash-input>")
+        self.assertEqual((m["role"], m["kind"], m["text"]), ("user", "text", "! ls -a"))
+        m = one("<bash-stdout>\n\x1b[1ma.txt\x1b[0m\nb.txt\n</bash-stdout><bash-stderr>warn: c</bash-stderr>")
+        self.assertEqual((m["role"], m["tool"]["name"], m["tool"]["summary"], m["tool"]["output"]), ("tool", "Output", "a.txt", "a.txt\nb.txt\nwarn: c"))
+        self.assertEqual(one("<bash-stdout></bash-stdout><bash-stderr></bash-stderr>")["tool"]["summary"], "(none)")
+        self.assertEqual(one("why does <bash-stdout>x</bash-stdout> show?")["text"], "why does <bash-stdout>x</bash-stdout> show?")
+
     def test_pending_then_absorbed_mid_turn(self):
         q = lambda op, c: {"type": "queue-operation", "operation": op, "content": c, "timestamp": "2026-11-10T15:00:00Z"}
         prompt = {"type": "user", "uuid": "u1", "parentUuid": None, "timestamp": "2026-11-10T15:00:00Z",
@@ -4361,6 +4915,8 @@ class TestFileOp(unittest.TestCase):
             ("vscode://file/abs/y.py:12:5", ("/abs/y.py", 12)),  # Codex's file_opener URIs
             ("Cursor://file/a%20b/c.md", ("/a b/c.md", None)),
             (" report.md ", ("/b/report.md", None)),
+            ("sandbox:/w/audits/pack-2026-12-20.zip", ("/w/audits/pack-2026-12-20.zip", None)),  # Codex's download links
+            ("sandbox:/mnt/data/a.md#L2", ("/mnt/data/a.md", 2)),
         ]:
             self.assertEqual(tdroid_agent.resolve_file_link(target, "/b"), want, target)
         self.assertRaises(ValueError, tdroid_agent.resolve_file_link, "#L3", "/b")
@@ -4789,6 +5345,21 @@ class TestScreenStream(unittest.TestCase):
         screens = self.out.events("screen")
         self.assertEqual((len(screens), screens[-1]["intro"]["agent"]), (2, "Codex"))
 
+    def test_agent_leaving_the_foreground_lists_the_panes_at_once(self):
+        """^C ^C on Claude: the app kept the chat view until the next 5 s refresh."""
+        snap = lambda cmd: {**tdroid_agent.snapshot_pane(self.pane), "cmd": cmd}
+        polls = [("claude", False), ("claude", False), ("bash", True)]
+        self.srv._panes_cache = [{"id": self.pane, "claude": {"harness": "claude"}}]
+        for cmd, due in polls:
+            with mock.patch.object(tdroid_agent, "snapshot_pane", return_value=snap(cmd)):
+                self.srv._poll_screen()
+            self.assertEqual(self.srv._panes_due, due, cmd)
+        self.srv._panes_due, self.srv._panes_cache = False, [{"id": self.pane, "claude": None}]
+        with mock.patch.object(tdroid_agent, "snapshot_pane", return_value=snap("vim")):
+            self.srv._poll_screen()
+        self.assertFalse(self.srv._panes_due)  # a shell pane running a command: the usual refresh
+        self.assertEqual(tdroid_agent.snapshot_pane(self.pane)["cmd"], tmux("display-message", "-p", "-t", self.pane, "#{pane_current_command}").strip())
+
     def test_dead_pane_backs_off(self):
         self.srv._poll_screen()
         self.assertEqual(len(self.out.events("screen")), 1)
@@ -4958,12 +5529,117 @@ class TestSendBuffer(unittest.TestCase):
 
         with mock.patch.object(tdroid_agent, "tmux_run", spy):
             srv._handle_request(json.dumps({"id": 1, "op": "send", "pane": pane, "text": "hi", "enter": False}))
+            srv._drain_inputs()
             srv._handle_request(json.dumps({"id": 2, "op": "send", "pane": "%99", "text": "lost", "enter": False}))
+            srv._drain_inputs()
         replies = {r["id"]: r for r in map(json.loads, out.lines) if "id" in r}
         self.assertTrue(replies[1]["ok"])
         self.assertFalse(replies[2]["ok"])
         self.assertEqual(loads, [f"tdroid-paste-{os.getpid()}"] * 2)
         self.assertEqual(tmux("list-buffers", "-F", "#{buffer_name}").split(), [])
+
+
+INPUT_RECORDER = r"""
+import os, sys, tty
+tty.setraw(0)
+sys.stdout.write("\x1b[?2004hready")
+sys.stdout.flush()
+with open(sys.argv[1], "ab", buffering=0) as f:
+    while True:
+        f.write(os.read(0, 1024))
+"""
+
+
+class TestInputDelivery(unittest.TestCase):
+    """What a pane's program receives, byte for byte: a raw-mode recorder with bracketed paste on."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        kill_test_server()
+        self.addCleanup(kill_test_server)
+        self.out, script = os.path.join(self.dir, "out"), os.path.join(self.dir, "rec.py")
+        with open(script, "w") as f:
+            f.write(INPUT_RECORDER)
+        tmux("new-session", "-d", "-s", "in", "-x", "80", "-y", "24", f"exec python3 -I {script} {self.out}")
+        self.pane = tmux("list-panes", "-t", "in", "-F", "#{pane_id}").strip()
+        wait_for_text(self.pane, "ready")
+
+    def agent(self, **env):
+        ag = AgentProcess(env)
+        self.addCleanup(ag.kill)
+        ag.read_until(lambda o: o.get("ev") == "panes", timeout=10)
+        return ag
+
+    def received(self, end):
+        """The bytes the program got, once they end with `end` (or after 5 s)."""
+        deadline = time.time() + 5
+        while True:
+            with open(self.out, "rb") as f:
+                got = f.read()
+            if got.endswith(end) or time.time() > deadline:
+                return got
+            time.sleep(0.05)
+
+    def test_multi_line_send_is_one_bracketed_paste(self):
+        ag = self.agent()
+        ag.send({"id": 1, "op": "send", "pane": self.pane, "text": "one\ntwo", "enter": True})
+        self.assertEqual(self.received(b"~\r"), b"\x1b[200~one\rtwo\x1b[201~\r")
+
+    def test_order_across_ops(self):
+        """send, type, keys: the pane gets them in the order they came, not the slow ones last."""
+        ag = self.agent()
+        want = b""
+        for i in range(8):
+            ag.send({"id": 1, "op": "type", "pane": self.pane, "text": f"a{i}"})
+            ag.send({"id": 2, "op": "keys", "pane": self.pane, "keys": ["BSpace"]})
+            ag.send({"id": 3, "op": "type", "pane": self.pane, "text": "b"})
+            ag.send({"id": 4, "op": "send", "pane": self.pane, "text": "s", "enter": True})
+            want += b"a%d\x7fb\x1b[200~s\x1b[201~\r" % i
+        ag.send({"id": 5, "op": "type", "pane": self.pane, "text": "END"})
+        self.assertEqual(self.received(b"END"), want + b"END")
+
+    def test_semicolon_and_half_an_emoji(self):
+        """tmux reads an argument's trailing `;` as the end of its command; a lone surrogate isn't UTF-8."""
+        ag = self.agent()
+        for i, text in enumerate(("a", ";", "b;", "c\\;", "\ud83d", "\ud83d\ude00")):
+            ag.send({"id": i, "op": "type", "pane": self.pane, "text": text})
+        ag.send({"id": 7, "op": "keys", "pane": self.pane, "keys": [";", "x;"]})
+        ag.send({"id": 8, "op": "send", "pane": self.pane, "text": "p\ud83d;", "enter": False})
+        self.assertEqual(self.received(b"\x1b[201~").decode(), "a;b;c\\;\ufffd\U0001f600;x;\x1b[200~p\ufffd;\x1b[201~")
+
+    def test_sent_when_the_link_closes_right_after(self):
+        ag = self.agent()
+        for i in range(3):
+            ag.send({"id": i, "op": "send", "pane": self.pane, "text": f"m{i}", "enter": True})
+        ag.close(timeout=15)
+        self.assertEqual(self.received(b"m2\x1b[201~\r"), b"".join(b"\x1b[200~m%d\x1b[201~\r" % i for i in range(3)))
+
+    def test_sent_when_stdout_closed_first(self):
+        """A dropped link can close the helper's stdout before its stdin has been read to the end."""
+        ag = subprocess.Popen([sys.executable, AGENT_SCRIPT, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(ag.wait)
+        self.addCleanup(ag.kill)
+        while json.loads(ag.stdout.readline())["ev"] != "panes":
+            pass
+        ag.stdout.close()
+        for req in ({"id": 1, "op": "ping"}, {"id": 2, "op": "send", "pane": self.pane, "text": "late", "enter": False}):
+            ag.stdin.write(json.dumps(req) + "\n")
+            ag.stdin.flush()
+            time.sleep(0.3)
+        ag.stdin.close()
+        self.assertEqual(self.received(b"\x1b[201~"), b"\x1b[200~late\x1b[201~")
+
+    def test_sent_before_a_signal_ends_the_helper(self):
+        """SIGTERM and the idle timeout leave through the same _leave."""
+        ag = self.agent()
+        for i in range(3):
+            ag.send({"id": i, "op": "send", "pane": self.pane, "text": f"m{i}", "enter": True})
+        ag.read_until(lambda o: o.get("id") == 0, timeout=5)
+        ag.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(ag.proc.wait(timeout=15), 0)
+        self.assertEqual(self.received(b"m2\x1b[201~\r"), b"".join(b"\x1b[200~m%d\x1b[201~\r" % i for i in range(3)))
 
 
 class TestPiLiveAccumulation(unittest.TestCase):
@@ -5261,7 +5937,7 @@ class TestAskQuestionPreview(unittest.TestCase):
             "• Updated Plan", "  └ ✔ Read the parser", "    ✔ Fix the bug", "    ✔ Run the tests", "",
             "› 1. first thing", "  2. second thing", "", "• Done, both items handled.", "", "",
             "  gpt-5.5 high · 80% context left"])
-        self.assertIsNone(tdroid_agent.parse_prompt(screen))
+        self.assertIsNone(tdroid_agent.parse_prompt(screen, "codex"))
 
     def test_header_far_above_the_question_is_not_a_menu(self):
         screen = "\n".join([" ☐ Fix the parser", "", "some output", "more output", "", "Which one?", "",
@@ -5285,7 +5961,7 @@ class TestAskQuestionPreview(unittest.TestCase):
         row: both stay out of the last option and the rows left over; the preview ends "✂ 21 lines hidden"."""
         with open(os.path.join(CLAUDE_FIXTURES, "askq-preview-narrow.txt")) as f:
             text = f.read()
-        lines, preview = tdroid_agent._split_preview(tdroid_agent._normalize_screen(text))
+        lines, preview, _ = tdroid_agent._split_preview(tdroid_agent._normalize_screen(text))
         self.assertEqual(preview[-2:], ["line 19", "✂ 21 lines hidden"])
         self.assertFalse([l for l in lines if "hidden" in l or "┘" in l or "add notes" == l.strip()])
         p = tdroid_agent.parse_prompt(text)
@@ -5356,6 +6032,34 @@ class TestRewindMenus(unittest.TestCase):
                                      "│ (1m ago)", "The conversation goes back to before this message.",
                                      "The code will be unchanged."]))
 
+    def test_confirmation_353_code_and_warning(self):
+        """Claude Code 2.1.353, code to restore: six options, and the warning drawn under them goes to the
+        end of the detail (the card had cut "The code will be restored…" and never showed the warning)."""
+        p = tdroid_agent.parse_prompt(self.fixture("rewind-confirm-353.txt"))
+        self.assertEqual([o["label"] for o in p["options"]],
+                         ["Restore code and conversation", "Restore conversation", "Restore code",
+                          "Summarize from here", "Summarize up to here", "Never mind"])
+        self.assertEqual(p["detail"].split("\n")[-2:],
+                         ["The code will be restored +1 -1 in note.txt.",
+                          "⚠ Restored files go back whole, losing later changes by anyone. Bash changes to other "
+                          "files are not undone."])
+
+    def test_list_353_current_is_an_item(self):
+        """2.1.353 draws "(current)" as an item of its own, highlighted when the list opens."""
+        p = tdroid_agent.parse_prompt(self.fixture("rewind-list-353.txt"))
+        self.assertEqual([(o["label"][:30], o.get("description"), o["selected"]) for o in p["options"]][-2:],
+                         [("Reply with only the word DELTA", "No code changes", False), ("(current)", None, True)])
+        self.assertEqual(p["options"][1]["keys"], ["Up"] * 3 + ["Enter"])
+
+    def test_summarizing_works(self):
+        """"Summarize from here" summarizes inside the dialog, "✢ Summarizing…" over "esc to cancel": working
+        with that busy line (it showed Needs you), and no card."""
+        text = self.fixture("rewind-summarizing-353.txt")
+        self.assertIsNone(tdroid_agent.parse_prompt(text))
+        self.assertEqual(tdroid_agent.classify_screen_state(text, "claude"), "working")
+        self.assertEqual(tdroid_agent.parse_status(text), "Summarizing…")
+        self.assertIsNone(tdroid_agent.parse_status(text, "pi"))
+
     def test_message_list(self):
         """The first step: your messages, unnumbered, the highlighted one marked "  ❯ "; arrows + Enter pick."""
         text = self.fixture("rewind-list.txt")
@@ -5423,6 +6127,773 @@ class TestRewindMenus(unittest.TestCase):
         self.assertIsNone(tdroid_agent.parse_prompt(echoed))
         col0 = "\n".join(["▔" * 40, "", "❯ first message", "  more of it", "", "  second", "", "Esc to cancel"])
         self.assertIsNone(tdroid_agent.parse_prompt(col0))
+
+
+class TestAgentButtonMenus(unittest.TestCase):
+    """The menus the app's Agent button opens (Model & effort, Rewind, Resume), captured 2026-12-20 from
+    Claude Code 2.1.353, codex-cli 0.179.0 and agy 1.6.1 test sessions (paths and titles replaced). agy's
+    /resume lists every conversation: its fixture keeps only the search box, the hint, the footer and our
+    own row; the other rows are anonymized (letters a, digits 0)."""
+
+    def fixture(self, harness, name):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", harness, name)) as f:
+            return f.read()
+
+    def test_claude_model_with_effort(self):
+        """/model sets both the model and its effort in one card: a model's keys only move the highlight (its
+        digit would pick it and close the menu), ←/→ the effort, and `apply` saves."""
+        text = self.fixture("claude", "model.txt")
+        p = tdroid_agent.parse_prompt(text)
+        self.assertEqual(p["question"], "Select model")
+        self.assertEqual(p["effort"], "xHigh")
+        self.assertEqual([(o["key"], o["keys"]) for o in p["options"]],
+                         [("1", ["Up"]), ("2", []), ("3", ["Down"]), ("4", ["Down"] * 2), ("5", ["Down"] * 3)])
+        self.assertTrue(p["options"][1]["selected"])
+        # its padded columns become one separator
+        self.assertEqual([o["label"] for o in p["options"][:2]],
+                         ["Default (recommended) · Opus 5.5 · For complex work and everyday tasks",
+                          "Opus 5.5 ✔ · For complex work and everyday tasks"])
+        self.assertEqual([(o["label"], o["keys"]) for o in p["apply"]], [("This session only", ["s"]), ("Save as default", ["Enter"])])
+        # Max effort adds a note of its own above the hint row, and leaves its rows blank afterwards
+        for note in ("  May use excessive tokens resulting in long response times or overthinking. Use sparingly for the\n  hardest tasks.\n\n", "\n\n\n"):
+            p = tdroid_agent.parse_prompt(text.replace("  Use /fast", note + "  Use /fast"))
+            self.assertEqual([o["label"] for o in p["apply"]], ["This session only", "Save as default"])
+        self.assertEqual([o["label"] for o in tdroid_agent.parse_prompt(
+            text.replace("s to use this session only · ", ""))["apply"]], ["Save as default"])
+        self.assertEqual(tdroid_agent.classify_screen_state(text, "claude"), "waiting")
+        for level, row in [("Medium", "  ◐ Medium effort (default) ←/→ to adjust"), ("Max", "  ◈ Max effort ←/→ to adjust")]:
+            p = tdroid_agent.parse_prompt(re.sub(r"(?m)^  ◉ xHigh effort ←/→ to adjust$", row, text))
+            self.assertEqual(p["effort"], level)
+        # any other numbered menu keeps its digits
+        self.assertNotIn("apply", tdroid_agent.parse_prompt(self.fixture("claude", "rewind-confirm-353.txt")))
+
+    def test_claude_resume(self):
+        """/resume: sessions over their "13 seconds ago · HEAD · 463.3KB" rows. The folder's name heads the
+        list and the search box sits over it: neither is an option."""
+        p = tdroid_agent.parse_prompt(self.fixture("claude", "resume.txt"))
+        self.assertEqual((p["question"], p["detail"]), ("Resume session", ""))
+        self.assertEqual([(o["label"], o["selected"], o["keys"]) for o in p["options"]],
+                         [("Add a README", True, ["Enter"]), ("Fix the login test", False, ["Down", "Enter"])])
+        self.assertTrue(p["options"][1]["description"].endswith("· HEAD · 463.6KB"))
+
+    def test_claude_resume_one_or_no_session(self):
+        """One other session in the folder is a list of one (it had no card, so the Agent menu typed into
+        its search box); none ("No sessions in this project yet") gets a card that closes it with Esc."""
+        text = self.fixture("claude", "resume-one-353.txt")
+        p = tdroid_agent.parse_prompt(text)
+        self.assertEqual([(o["label"], o["selected"], o["keys"]) for o in p["options"]], [("Reply with a word", True, ["Enter"])])
+        self.assertEqual(p["options"][0]["description"], "59 seconds ago · HEAD · 563.6KB")
+        text = self.fixture("claude", "resume-none-353.txt")
+        p = tdroid_agent.parse_prompt(text)
+        self.assertEqual((p["question"], p["detail"]), ("Resume session", "project\nNo sessions in this project yet"))
+        self.assertEqual([(o["key"], o["keys"]) for o in p["options"]], [("Esc", ["Escape"])])
+        self.assertEqual(tdroid_agent.classify_screen_state(text, "claude"), "waiting")
+        # one ❯ row in the conversation is no list: under a ─ rule, an echoed message isn't one
+        self.assertIsNone(tdroid_agent.parse_prompt("\n".join(["─" * 40, "  ❯ only one", "", "Esc to cancel"])))
+
+    def test_codex_model_then_effort(self):
+        """/model: the model list, then (Enter) its reasoning levels; Codex has no effort slider. Both say
+        "esc back": a Back button (the card had none). The list's "↓" row (more models below) goes to the detail."""
+        p = tdroid_agent.parse_prompt(self.fixture("codex", "model-0.179.txt"), "codex")
+        self.assertEqual((p["question"], len(p["options"])), ("Select Model and Effort", 9))
+        self.assertEqual(p["options"][1]["keys"], ["Down", "Enter"])
+        self.assertEqual((p["options"][-1]["label"], p["options"][-1]["keys"]), ("Back", ["Escape"]))
+        self.assertEqual(p["detail"], "↓ more in the screen view")
+        p = tdroid_agent.parse_prompt(self.fixture("codex", "effort-0.179.txt"), "codex")
+        self.assertEqual(p["question"], "Select Reasoning Level for GPT-6.3-Astra")
+        self.assertEqual([o["key"] for o in p["options"] if o["selected"]], ["2"])
+        self.assertEqual(p["options"][0]["keys"], ["Up", "Enter"])
+        self.assertFalse(any(o["key"] in ("←", "→") for o in p["options"]))
+        self.assertEqual((p["options"][-1]["key"], p["detail"]), ("Esc", ""))
+
+    def test_codex_popup(self):
+        """0.179's start-up "Your 2026 Codex Recap" pop-up over the composer had no card and read Ready: a card
+        with its items (by arrows and Enter) and Esc, and waiting."""
+        text = self.fixture("codex", "popup-0.179.txt")
+        p = tdroid_agent.parse_prompt(text, "codex")
+        self.assertEqual(p["question"], "Your 2026 Codex Recap")
+        self.assertEqual([(o["label"], o["selected"], o["keys"]) for o in p["options"]],
+                         [("Watch now", True, ["Enter"]), ("Don\u2019t ask again for 2026", False, ["Down", "Enter"]),
+                          ("Dismiss", False, ["Escape"])])
+        self.assertEqual(tdroid_agent.classify_screen_state(text, "codex"), "waiting")
+        self.assertIsNone(tdroid_agent.parse_prompt(text.replace("esc dismiss", "esc close"), "codex"))
+
+    def test_codex_resume(self):
+        """/resume (codex-cli 0.179, our own test threads): a card with the sessions and Esc, and waiting.
+        Its rule ends in the list position ("──── 1 / 2 · 100% ─"), which read as pi's busy line: the
+        pane showed Working, and opening and closing the picker sent a "finished" notification."""
+        text = self.fixture("codex", "resume-0.179.txt")
+        p = tdroid_agent.parse_prompt(text, "codex")
+        self.assertEqual((p["question"], p["detail"]), ("Resume a previous session", "1 / 2 · 100%"))
+        self.assertEqual([(o["label"], o.get("description"), o["selected"], o["keys"]) for o in p["options"]],
+                         [("Reply with charlie", "1s ago", True, ["Enter"]), ("Reply with alpha", "16s ago", False, ["Down", "Enter"]),
+                          ("Close", None, False, ["Escape"])])
+        self.assertEqual(tdroid_agent.classify_screen_state(text, "codex"), "waiting")
+        none = self.fixture("codex", "resume-none-0.179.txt")
+        p = tdroid_agent.parse_prompt(none, "codex")
+        self.assertEqual((p["detail"], [o["key"] for o in p["options"]]), ("No sessions yet\n0 / 0 · 100%", ["Esc"]))
+        for t in (text, none, "─" * 85 + " 1 / 2 · 100% ─\n"):
+            self.assertIsNone(tdroid_agent.parse_status(t, "codex"))
+            self.assertIsNone(tdroid_agent.parse_status(t))
+        self.assertEqual(tdroid_agent.parse_status("── ⠋ Working ──────\n", "pi"), "Working")  # pi's still is
+        self.assertIsNone(tdroid_agent.parse_status("── ⠋ Working ──────\n", "codex"))
+
+    def test_codex_backtrack(self):
+        """Esc Esc: "Browsing transcript" in the footer, a mode with no list. The card's buttons send h, l,
+        Enter and Esc, never ←."""
+        text = self.fixture("codex", "backtrack-0.179.txt")
+        p = tdroid_agent.parse_prompt(text, "codex")
+        self.assertEqual(p["question"], "Rewind to a message")
+        self.assertEqual([o["keys"] for o in p["options"]], [["Enter"], ["h"], ["l"], ["Escape"]])
+        self.assertEqual(tdroid_agent.classify_screen_state(text, "codex"), "waiting")
+        idle = text.replace("Browsing transcript · ↑↓/jk scroll · ←→/hl prompts · ^t details · ↵ rewind · esc back",
+                            "← for agents · ? for shortcuts")
+        self.assertIsNone(tdroid_agent.parse_prompt(idle, "codex"))
+        said = idle.replace("› Ask Codex", "• Browsing transcript · is what the footer says\n\n\n\n› Ask Codex")
+        self.assertIsNone(tdroid_agent.parse_prompt(said, "codex"))  # in the conversation, not the footer
+
+    def test_agy_model_with_effort(self):
+        """/model: the slider's ◉ is the current level, read off the labels row under it."""
+        p = tdroid_agent.parse_prompt(self.fixture("agy", "model-1.6.1.txt"), "agy")
+        self.assertEqual((p["question"], p["detail"]), ("Switch Model", "Effort: medium"))
+        self.assertEqual([o["label"] for o in p["options"] if o["selected"]], ["Gemini Neon — (current)"])
+        self.assertEqual([o["keys"] for o in p["options"][-2:]], [["Left"], ["Right"]])
+        self.assertEqual(tdroid_agent.parse_prompt(agy_fixture("model.txt"), "agy")["detail"], "Effort: low")  # 1.5.8
+
+    def test_agy_resume(self):
+        """/resume: the rows over its "Type to search conversations..." box are its header, not options."""
+        p = tdroid_agent.parse_prompt(self.fixture("agy", "resume-1.6.1.txt"), "agy")
+        self.assertEqual(len(p["options"]), 10)
+        self.assertEqual((p["options"][0]["label"], p["options"][0]["selected"]),
+                         ("[CURRENT] Single word reply — 11 steps — 5m ago", True))
+        self.assertEqual(p["options"][9]["keys"], ["Down"] * 9 + ["Enter"])
+        self.assertFalse(any("Type to search" in o["label"] or "Type to search" in p["detail"] for o in p["options"]))
+        self.assertEqual(p["question"], "aaaaaaaaaaaaa")  # the anonymized row over the search box
+
+
+def any_fixture(harness, name):
+    with open(os.path.join(os.path.dirname(CLAUDE_FIXTURES), harness, name)) as f:
+        return f.read()
+
+
+QUOTED = {"❯": "❯ 1. No, cancel\n  2. Yes, run it\n\n  esc to cancel\n",
+          "›": "› 1. No, cancel\n  2. Yes, run it\n\n  esc to cancel\n",
+          ">": "> 1. No, cancel\n  2. Yes, run it\n\n  ↑/↓ Navigate · esc to cancel\n",
+          " ❯": " ❯ No, cancel\n   Yes, run it\n\n Esc to cancel\n",
+          "→": "→ No, cancel\n  Yes, run it\n\n  Enter to select · Escape to cancel\n"}
+
+
+class TestLiveMenuOnly(unittest.TestCase):
+    """The card is the menu the pane's own agent has up now, never text that looks like one: a wrong card
+    makes "No" press Enter on "Yes"."""
+
+    def state(self, text, harness):
+        return tdroid_agent.classify_screen_state(text, harness)
+
+    def test_quoted_menu_above_the_real_one(self):
+        for harness, name in (("agy", "approval.txt"), ("codex", "approval.txt"), ("claude", "trust.txt"),
+                              ("claude", "askq-descriptions.txt"), ("claude", "resume.txt"), ("claude", "rewind-confirm-353.txt"),
+                              ("claude", "askq-preview-1.txt"), ("pi", "thinking.txt"), ("agy", "model-1.6.1.txt")):
+            text = any_fixture(harness, name)
+            real = tdroid_agent.parse_prompt(text, harness)
+            for glyph, quoted in QUOTED.items():
+                self.assertEqual(tdroid_agent.parse_prompt(quoted + "\n" + text, harness), real, (harness, name, glyph))
+
+    def test_quoted_menu_inside_the_command_being_approved(self):
+        text = any_fixture("agy", "approval.txt")
+        labels = [o["label"] for o in tdroid_agent.parse_prompt(text, "agy")["options"]]
+        for quoted in QUOTED.values():
+            for body in (quoted, quoted.split("\n\n")[0] + "\n"):  # the second: right on the question
+                got = tdroid_agent.parse_prompt(text.replace("Run this command?\n", body + "Run this command?\n"), "agy")
+                self.assertEqual([o["label"] for o in got["options"]], labels, body)
+
+    def test_quoted_menu_above_one_no_parser_knows(self):
+        """The real menu's cursor or hint changed: no card at all, not the quoted one."""
+        for harness, name, a, b in (("agy", "approval.txt", "> 1.", "* 1."), ("agy", "approval.txt", "↑/↓ Navigate", "Arrows"),
+                                    ("codex", "approval.txt", "› 1.", "* 1."), ("codex", "approval.txt", "esc to cancel", "q quits"),
+                                    ("pi", "thinking.txt", "→ ", "» "), ("claude", "rewind-confirm-353.txt", "❯ 1.", "* 1."),
+                                    ("claude", "trust.txt", "Esc to cancel", "q quits")):
+            text = any_fixture(harness, name)
+            self.assertIn(a, text)
+            for quoted in QUOTED.values():
+                self.assertIsNone(tdroid_agent.parse_prompt(quoted + "\n" + text.replace(a, b), harness), (harness, name, b, quoted))
+
+    def test_unknown_menu_is_not_idle(self):
+        for harness, name, a, b in (("codex", "approval.txt", "Press enter to confirm or esc to cancel", "Pick one"),
+                                    ("codex", "approval-0.177.txt", "Press enter to confirm or esc to cancel", "Pick one"),
+                                    ("codex", "resume-0.179.txt", "enter resume", "enter opens"),
+                                    ("agy", "approval.txt", "> 1.", "* 1."), ("agy", "model-1.6.1.txt", "↑/↓ Navigate", "Arrows"),
+                                    ("agy", "rewind.txt", "> (current)", "* (current)"),
+                                    ("pi", "thinking.txt", "→ ", "» "), ("pi", "settings.txt", "→ ", "» ")):
+            text = any_fixture(harness, name)
+            self.assertEqual(self.state(text, harness), "waiting")
+            self.assertIn(a, text)
+            self.assertEqual(self.state(text.replace(a, b), harness), "unknown", (harness, name))
+        self.assertIsNone(tdroid_agent.parse_input(any_fixture("agy", "model-1.6.1.txt").replace("> Gemini", "* Gemini"), "agy"))
+
+    def test_healthy_panes_are_not_unknown(self):
+        for harness, name, want in (("agy", "intro.txt", "idle"), ("agy", "background-agents.txt", "idle"), ("agy", "slash.txt", "idle"), ("agy", "streaming.txt", "working"),
+                                    ("agy", "queued.txt", "working"), ("codex", "intro.txt", "idle"), ("codex", "intro-0.177.txt", "idle"),
+                                    ("codex", "queued.txt", "idle"), ("codex", "steer-0.177.txt", "working"),
+                                    ("codex", "streaming.txt", "idle"), ("codex", "titled-0.177.txt", "idle"),
+                                    ("pi", "idle.txt", "idle"), ("pi", "working.txt", "working"),
+                                    ("claude", "intro-narrow.txt", "idle"), ("claude", "rewind-restored-353.txt", "idle")):
+            self.assertEqual(self.state(any_fixture(harness, name), harness), want, (harness, name))
+        # with a draft in it
+        draft = any_fixture("codex", "intro.txt").replace("› Ask Codex to do anything", "› fix the\n\n  parser")
+        self.assertEqual(self.state(draft, "codex"), "idle")
+        rule = "─" * 90
+        for box in ("fix it", "fix\n\nthe parser", ""):
+            self.assertEqual(self.state(f"{rule}\n\n hi\n\n{rule}\n{box}\n{rule}\n/home/user\n0.0%/32k (auto)", "pi"), "idle", box)
+
+    def test_agy_background_agents_under_the_box(self):
+        """agy lists its running background agents under its input box, between rules: any number is idle. A
+        menu there, readable or not, still wins, also with that list under it."""
+        text = any_fixture("agy", "background-agents.txt")
+        rows = [l for l in text.split("\n") if l.startswith("  ● ")]
+        for n in (1, 2, 6):
+            tasks = "\n".join((rows * 3)[:n])
+            shown = text.replace("\n".join(rows), tasks)
+            self.assertEqual((self.state(shown, "agy"), tdroid_agent.parse_input(shown, "agy")), ("idle", ""), n)
+            for quoted in QUOTED.values():
+                self.assertIsNone(tdroid_agent.parse_prompt(quoted + "\n" + shown, "agy"), (n, quoted))
+            for name in ("approval.txt", "model-1.6.1.txt", "rewind-chat-1.6.1.txt"):
+                menu = any_fixture("agy", name)
+                real = tdroid_agent.parse_prompt(menu, "agy")
+                under = menu.rstrip("\n") + "\n" + "\n".join(["─" * 147, tasks, "─" * 147, "? for shortcuts"])
+                for full in (shown + menu, under):
+                    self.assertEqual([o["label"] for o in tdroid_agent.parse_prompt(full, "agy")["options"]],
+                                     [o["label"] for o in real["options"]], (n, name))
+                    for a, b in ((r"(?m)^> (?=\S)", "* "), ("↑/↓ Navigate", "Arrows")):  # its cursor or hint unknown
+                        self.assertEqual(self.state(re.sub(a, b, full), "agy"), "unknown", (n, name, b))
+
+    def test_open_codex_turn_behind_an_unknown_menu(self):
+        with mock.patch.object(tdroid_agent, "find_transcript", return_value="x"), \
+                mock.patch.object(tdroid_agent, "codex_turn_open", return_value=True):
+            for screen, want in (("idle", "working"), ("unknown", "unknown"), ("waiting", "waiting")):
+                with mock.patch.object(tdroid_agent, "get_state_from_screen", return_value=screen):
+                    self.assertEqual(tdroid_agent.get_session_state("s", "%1", "codex"), want)
+
+    def test_text_over_an_input_box(self):
+        """A quoted menu in the conversation, or a numbered draft, while the agent's own box is there."""
+        r = "─" * 90
+        boxes = {"codex": [f"{r}\n› Ask Codex to do anything\n{r}\n  GPT-6-Astra low · ~/p\n  esc again to edit",
+                           "› Ask Codex to do anything\n\n  GPT-6-Astra low · ~/p\n  esc again to edit"],
+                 "agy": [f"{r}\n>\n{r}\nesc to cancel"], "pi": [f"{r}\n\n{r}\n~/p\n0.0%/32k"],
+                 "claude": [f"{r}\n❯ \n{r}\n  esc to undo"]}
+        for harness, shown in boxes.items():
+            for box in shown:
+                for quoted in QUOTED.values():
+                    self.assertIsNone(tdroid_agent.parse_prompt("• So:\n\n" + quoted + "\n" + box, harness), (harness, quoted))
+                    self.assertEqual(self.state("• So:\n\n" + quoted + "\n" + box, harness), "idle", (harness, quoted))
+        for harness, glyph in (("codex", "›"), ("claude", "❯")):
+            for box in boxes[harness]:
+                draft = re.sub(rf"(?m)^{glyph}.*$", f"{glyph} 1. one\n  2. two", box)
+                self.assertIsNone(tdroid_agent.parse_prompt(draft, harness))
+                self.assertEqual(self.state(draft, harness), "idle")
+
+    def test_no_card_without_an_agent(self):
+        for harness, name in (("codex", "approval.txt"), ("claude", "trust.txt"), ("pi", "thinking.txt"), ("agy", "approval.txt")):
+            self.assertIsNone(tdroid_agent.parse_prompt(any_fixture(harness, name), None))
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        text = any_fixture("claude", "trust.txt")
+        srv._emit_screen("%1", {"text": text, "width": 80, "height": 24, "cursor": {"x": 0, "y": 0}, "alt": True, "mouse": False,
+                                "prompt": tdroid_agent.parse_prompt(text), "status": None})
+        self.assertIsNone(out.events("screen")[-1]["prompt"])
+
+    def test_a_box_elsewhere_is_no_preview(self):
+        dialog = "\n".join(["─" * 60, " Bash command", "   touch x", " Do you want to proceed?", " ❯ 1. Yes", "   2. No",
+                            "", " Esc to cancel"])
+        p = tdroid_agent.parse_prompt("  1. Fruit    ┌──────┐\n  2. Veg      │ text │\n              └──────┘\n" + dialog)
+        self.assertTrue(all("keys" not in o for o in p["options"]))
+        self.assertNotIn("preview", p)
+
+    def test_wrapped_label_is_one_option(self):
+        rows = ["─" * 28, " Accessing workspace:", "", " ❯ No, exit and leave this", "   folder", "   Yes, I trust it", "", " Esc to cancel"]
+        p = tdroid_agent.parse_prompt("\n".join(rows))
+        self.assertEqual([(o["label"], o["keys"]) for o in p["options"]],
+                         [("No, exit and leave this folder", ["Enter"]), ("Yes, I trust it", ["Down", "Enter"])])
+        # Codex /resume: a heading and a title's second row have one column
+        text = any_fixture("codex", "resume-0.179.txt").replace("    16s ago ", "    and more of it\n    Yesterday\n    16s ago ")
+        self.assertEqual([o["keys"] for o in tdroid_agent.parse_prompt(text, "codex")["options"]],
+                         [["Enter"], ["Down", "Enter"], ["Escape"]])
+        # agy: the command wraps at its ">", which looks like the cursor
+        text = any_fixture("agy", "approval.txt").replace("settings.json)\n", "> settings.json)\nand more\n")
+        p = tdroid_agent.parse_prompt(text, "agy")
+        self.assertEqual([(o["key"], len(o["keys"])) for o in p["options"]], [("1", 1), ("2", 2), ("3", 3), ("4", 4)])
+
+    def test_ten_options(self):
+        """tmux types the key "10" as a 1, then a 0."""
+        rows = ["─" * 40, "Which?", ""] + [("❯ " if i == 2 else "  ") + f"{i}. opt {i}" for i in range(1, 12)] + ["", "Esc to cancel"]
+        p = tdroid_agent.parse_prompt("\n".join(rows))
+        self.assertNotIn("keys", p["options"][8])
+        self.assertEqual([o["keys"] for o in p["options"][9:]], [["Down"] * 8 + ["Enter"], ["Down"] * 9 + ["Enter"]])
+
+    def test_id(self):
+        """The same whatever is highlighted or the effort level; another for another command, even one that
+        differs only in rows the card leaves out."""
+        ids = lambda *texts: len({tdroid_agent.parse_prompt(t, h)["id"] for h, t in texts})
+        agy, model = any_fixture("agy", "approval.txt"), any_fixture("agy", "model-1.6.1.txt")
+        claude, resume = any_fixture("claude", "model.txt"), any_fixture("codex", "resume-0.179.txt")
+        self.assertEqual(ids(("agy", agy), ("agy", agy.replace("> 1.", "  1.").replace("  2.", "> 2."))), 1)
+        self.assertEqual(ids(("agy", model), ("agy", model.replace("●━━━━━━━━━━◉", "◉──────────○"))), 1)
+        self.assertEqual(ids(("claude", claude), ("claude", claude.replace("xHigh effort ←", "Low effort ←"))), 1)
+        self.assertEqual(ids(("codex", resume), ("codex", resume.replace("  › 1s", "    1s").replace("    16s", "  › 16s")
+                                                 .replace("1 / 2 · 100%", "2 / 2 · 100%"))), 1)
+        self.assertEqual(ids(("agy", agy), ("agy", agy.replace("Requesting permission for:\n   sleep 8", "Requesting permission for:\n   sleep 9"))), 2)
+        for harness, dialog in (("claude", "─" * 40 + "\n Bash command\n%s\n Proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"),
+                                ("agy", "─" * 40 + "\n%s\nRun this command?\n> 1. Yes\n  2. No\n\n  ↑/↓ Navigate"),
+                                ("codex", "\n  Would you like to run this?\n\n%s\n\n› 1. Yes\n  2. No\n\n  esc to cancel")):
+            body = "\n".join(f"   line {i}" for i in range(20))
+            self.assertEqual(ids((harness, dialog % ("   $ first\n" + body)), (harness, dialog % ("   $ other\n" + body))), 2, harness)
+
+    def test_every_event_has_the_same_id(self):
+        """The screen event, enriched or not, the state event and `pick` name one menu alike."""
+        text = any_fixture("claude", "askq-preview-1.txt")
+        p = tdroid_agent.parse_prompt(text)
+        ask = {"questions": [{"question": "Which fruit? In full", "options": [{"label": l} for l in ("Apple", "Banana", "Cherry")]}]}
+        got = tdroid_agent.enrich_prompt(p, ask)
+        self.assertEqual((got["question"], got["id"]), ("Which fruit? In full", p["id"]))
+
+
+FAKE_MENU = """import os, sys, tty
+rows, heading, log = sys.argv[1].split("|"), sys.argv[2], sys.argv[3]
+at = 0
+tty.setraw(0)
+def draw():
+    out = ["─" * 60, "Requesting permission for:", "   rm x", "", "Pick"] + ([""] if heading == "gap" else [])
+    out += [("> " if i == at else "  ") + r for i, r in enumerate(rows)] + ["", "  ↑/↓ Navigate · enter Select", "esc to cancel"]
+    sys.stdout.write("\\x1b[H\\x1b[2J" + "\\r\\n".join(out)); sys.stdout.flush()
+draw()
+step = 2 if heading == "skips" else 1
+while True:
+    b = os.read(0, 64).decode()
+    for k in b.replace("\\x1bO", "\\x1b[").replace("\\x1b[A", "U").replace("\\x1b[B", "D"):
+        if k == "U": at = max(0, at - step)
+        elif k == "D": at = min(len(rows) - 1, at + step)
+        elif k == "\\r":
+            open(log, "a").write(rows[at] + "\\n")
+        draw()
+"""
+
+
+class TestPick(unittest.TestCase):
+    """`pick`: one tap on a card answers that menu's option or nothing."""
+
+    def server(self, harness):
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        srv._panes_cache = [{"id": "%1", "claude": {"harness": harness}}]
+        return srv, out
+
+    def ask(self, srv, out, **req):
+        srv._handle_request(json.dumps({"id": 1, "pane": "%1", **req}))
+        srv._drain_inputs()
+        return [r for r in map(json.loads, out.lines) if r.get("id") == 1][-1]
+
+    def drive(self, harness, screens, **req):
+        """The reply to `req` and the keys sent, in a pane whose screen is screens[0], then, once keys
+        were sent, screens[1], and so on."""
+        sent, (srv, out) = [], self.server(harness)
+        shown = lambda pane: {"text": screens[min(len(sent), len(screens) - 1)], "cursor": {"x": 0, "y": 0}}
+        with mock.patch.object(tdroid_agent, "snapshot_pane", side_effect=shown), mock.patch.object(tdroid_agent.time, "sleep"), \
+                mock.patch.object(tdroid_agent, "tmux_run", side_effect=lambda *a, **k: sent.append(a[4:] if a[0] == "send-keys" else a[0])):
+            return self.ask(srv, out, **req), sent
+
+    def test_keys(self):
+        dialog = "─" * 60 + "\n Bash command\n Proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel"
+        pid = tdroid_agent.parse_prompt(dialog)["id"]
+        reply, sent = self.drive("claude", [dialog], op="pick", prompt=pid, option=1)
+        self.assertEqual((reply["ok"], sent), (True, [("2",)]))  # its number, no Enter
+        for screen in (dialog.replace("Bash command", "Write file"), "$ "):  # another menu, or none
+            reply, sent = self.drive("claude", [screen], op="pick", prompt=pid, option=1)
+            self.assertEqual((reply["ok"], reply["error"][:12], sent), (False, "menu changed", []))
+        for bad in ({"option": 2}, {"option": -1}, {"option": True}, {"option": "1"}, {"apply": 0}, {"effort": "Left"}, {}):
+            reply, sent = self.drive("claude", [dialog], op="pick", prompt=pid, **bad)
+            self.assertEqual((reply["ok"], sent), (False, []), bad)
+
+    def test_preview_digit_then_enter(self):
+        text = any_fixture("claude", "askq-preview-1.txt")
+        moved = text.replace("❯ 1.", "  1.").replace("  2.", "❯ 2.")
+        pid = tdroid_agent.parse_prompt(text)["id"]
+        reply, sent = self.drive("claude", [text, moved], op="pick", prompt=pid, option=1)
+        self.assertEqual((reply["ok"], sent), (True, [("2",), ("Enter",)]))
+        reply, sent = self.drive("claude", [text, "● Thanks"], op="pick", prompt=pid, option=1)  # the digit answered
+        self.assertEqual((reply["ok"], sent), (False, [("2",)]))
+
+    def test_model_effort_and_apply(self):
+        text = any_fixture("claude", "model.txt")
+        pid = tdroid_agent.parse_prompt(text)["id"]
+        for req, keys in (({"effort": "Right"}, [("Right",)]), ({"apply": 0}, [("s",)]), ({"apply": 1}, [("Enter",)]),
+                          ({"option": 3}, [("Down", "Down")]), ({"option": 1}, [])):
+            reply, sent = self.drive("claude", [text], op="pick", prompt=pid, **req)
+            self.assertEqual((reply["ok"], sent), (True, keys), req)
+        self.assertFalse(self.drive("claude", [text], op="pick", prompt=pid, effort="Enter")[0]["ok"])
+
+    def test_scrolled_list_and_equal_labels(self):
+        """A list that scrolled under the highlight is matched by label; two rows with one label only by place."""
+        def screen(rows, at):
+            return "\n".join(["─" * 60, "Pick", ""] + [("> " if i == at else "  ") + r for i, r in enumerate(rows)] + ["", "  ↑/↓ Navigate"])
+        def pick(first, then, option):
+            pid = tdroid_agent.parse_prompt(first, "agy")["id"]
+            return self.drive("agy", [first, then], op="pick", prompt=pid, option=option)[0]["ok"]
+        self.assertTrue(pick(screen(["a", "b", "c"], 0), screen(["b", "c", "d"], 1), 2))
+        self.assertFalse(pick(screen(["a", "b", "c"], 0), screen(["b", "c", "d"], 2), 2))
+        self.assertTrue(pick(screen(["a", "ok", "ok"], 0), screen(["a", "ok", "ok"], 2), 2))
+        self.assertFalse(pick(screen(["a", "ok", "ok"], 0), screen(["a", "ok", "ok"], 1), 2))
+        self.assertFalse(pick(screen(["a", "ok", "ok"], 0), screen(["ok", "ok", "d"], 1), 2))
+
+    def test_send_checks_the_menu(self):
+        dialog = any_fixture("claude", "trust.txt")
+        pid = tdroid_agent.parse_prompt(dialog)["id"]
+        for shown, ok in (("", False), ("0" * 16, False), (pid, True), (None, True)):
+            reply, sent = self.drive("claude", [dialog], op="send", text="hi", prompt=shown)
+            self.assertEqual((reply["ok"], bool(sent)), (ok, ok), shown)
+            if not ok:
+                self.assertTrue(reply["error"].startswith("menu changed"))
+        self.assertTrue(self.drive("claude", ["$ "], op="send", text="hi", prompt="")[0]["ok"])
+
+    def test_replace_refuses_an_unknown_input_box(self):
+        for harness in ("claude", "codex", "agy", "pi"):
+            reply, sent = self.drive(harness, ["| my old draft |"], op="send", text="new", replace=True)
+            self.assertEqual((reply["ok"], sent), (False, []), harness)
+            self.assertIn("input line", reply["error"])
+
+    def test_in_a_real_pane(self):
+        """Against a menu program in tmux: the arrows land and Enter follows; where the program's highlight
+        skips rows the parser counts, no Enter is sent."""
+        kill_test_server()
+        self.addCleanup(kill_test_server)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        script, log = os.path.join(d, "menu.py"), os.path.join(d, "log")
+        with open(script, "w") as f:
+            f.write(FAKE_MENU)
+        for mode, option, want in (("plain", 2, "3. No"), ("skips", 1, None)):
+            open(log, "w").close()
+            tmux("new-session", "-d", "-s", mode, "-x", "80", "-y", "24", sys.executable, script, "1. Yes|2. Always|3. No", mode, log)
+            pane = tmux("list-panes", "-t", mode, "-F", "#{pane_id}").strip()
+            srv, out = self.server("agy")
+            srv._panes_cache[0]["id"] = pane
+            for _ in range(100):
+                menu = srv._menu(pane)
+                if menu:
+                    break
+                time.sleep(0.05)
+            reply = self.ask(srv, out, op="pick", pane=pane, prompt=menu["id"], option=option)
+            time.sleep(0.3)
+            with open(log) as f:
+                self.assertEqual((reply["ok"], f.read().strip() or None), (want is not None, want), mode)
+
+
+class TestInputLine(unittest.TestCase):
+    """The agent's input line (screen `input`), Claude's rewind seen on screen, and `send` with `replace`.
+    Claude Code 2.1.353 captures from a test session: after "Restore conversation" its input box holds the
+    message rewound to, and the transcript gets nothing until the next prompt."""
+
+    def fixture(self, name):
+        with open(os.path.join(CLAUDE_FIXTURES, name)) as f:
+            return f.read()
+
+    def box(self, *rows, width=60):
+        return "\n".join(["● done", "", "─" * width, *rows, "─" * width, "  ⏵⏵ auto mode on"])
+
+    def test_parse_input(self):
+        text = self.fixture("rewind-restored-353.txt")
+        self.assertEqual(tdroid_agent.parse_input(text, "claude"), "Reply with only the word BRAVO and nothing else.")
+        self.assertEqual(tdroid_agent.classify_screen_state(text, "claude"), "idle")
+        self.assertIsNone(tdroid_agent.parse_input(text, "pi"))
+        self.assertIsNone(tdroid_agent.parse_input(self.fixture("rewind-list-353.txt"), "claude"))  # a menu instead
+        self.assertEqual(tdroid_agent.parse_input(self.box("❯ "), "claude"), "")
+        # rows Claude wrapped join with a space, line breaks stay; a multi-row box is idle too (it was unknown)
+        text = self.box("❯ " + "word " * 10 + "endofrow", "  wrapped", "  short", "", "  last", width=60)
+        self.assertEqual(tdroid_agent.parse_input(text, "claude"), "word " * 10 + "endofrow wrapped\nshort\n\nlast")
+        self.assertEqual(tdroid_agent.classify_screen_state(text, "claude"), "idle")
+        # Codex's composer: its placeholder is dim (codex-cli 0.17x), your text is not
+        ph = self.box("\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m")
+        self.assertEqual(tdroid_agent.parse_input(ph, "codex"), "")
+        self.assertEqual(tdroid_agent.parse_input(ph.replace("\x1b[2mAsk", "\x1b[2mFind and fix"), "codex"), "")
+        self.assertEqual(tdroid_agent.parse_input(ph.replace("\x1b[2mAsk", "Ask"), "codex"), "")  # its usual one, however drawn
+        self.assertEqual(tdroid_agent.parse_input(ph.replace("\x1b[2mAsk Codex", "Ask Codex now"), "codex"), "Ask Codex now to do anything")
+        self.assertIsNone(tdroid_agent.parse_input(tdroid_agent.ANSI_RE.sub("", ph), "claude"))
+        # another grey is a placeholder too, a colour is text
+        for sgr, held in (("38;5;245", ""), ("0;90", ""), ("38;2;120;120;120", ""), ("38;5;2", "Find it to do anything"),
+                          ("38;2;200;20;20", "Find it to do anything"), ("38;5;90", "Find it to do anything")):
+            self.assertEqual(tdroid_agent.parse_input(ph.replace("\x1b[2mAsk Codex", f"\x1b[{sgr}mFind it"), "codex"), held, sgr)
+        # after Codex's rewind (Esc Esc, Enter; codex-cli 0.179) your message waits there, drawn plain
+        back = self.box("\x1b[1m\x1b[39m›\x1b[0m Reply with just the word charlie. No tools.")
+        self.assertEqual(tdroid_agent.parse_input(back, "codex"), "Reply with just the word charlie. No tools.")
+
+    def server(self, path):
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        srv._open_pane, srv._transcript_path = "%1", path
+        srv._panes_cache = [{"id": "%1", "claude": {"harness": "claude"}}]
+        srv._transcript_norm = tdroid_agent.normalizer_for(path)
+        srv._transcript_offset = srv._transcript_norm.read_tail(50)[1]
+        return srv, out
+
+    def snap(self, text):
+        return {"text": text, "width": 120, "height": 45, "cursor": {"x": 0, "y": 0},
+                "prompt": tdroid_agent.parse_prompt(tdroid_agent.ANSI_RE.sub("", text)), "status": None,
+                "alt": True, "mouse": False, "historySize": 0, "historyLimit": 0}
+
+    def test_rewind_cuts_the_chat(self):
+        """The rewind dialog, then the input box holding a message: the chat ends before it (a fresh
+        `messages` list), and a new helper (it restarts with every connection) agrees. The same text in the
+        input with no rewind before it (↑ recalls your last message) changes nothing."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "s.jsonl")
+        with open(path, "w") as f:
+            prev = None
+            for i, w in enumerate(["ALPHA", "BRAVO", "CHARLIE", "DELTA"]):
+                f.write(json.dumps({"type": "user", "uuid": f"u{i}", "parentUuid": prev, "message": {
+                    "role": "user", "content": f"Reply with only the word {w} and nothing else."}}) + "\n")
+                f.write(json.dumps({"type": "assistant", "uuid": f"a{i}", "parentUuid": f"u{i}", "message": {
+                    "role": "assistant", "content": [{"type": "text", "text": w}]}}) + "\n")
+                prev = f"a{i}"
+        restored = self.fixture("rewind-restored-353.txt")
+        with mock.patch.object(tdroid_agent, "REWIND_FILE", os.path.join(d, "rewind.json")):
+            srv, out = self.server(path)
+            srv._emit_screen("%1", self.snap(restored))  # not after a rewind: ↑ in Claude's input, say
+            self.assertEqual(out.events("messages"), [])
+            srv._emit_screen("%1", self.snap(self.fixture("rewind-list-353.txt")))  # the list, then Esc: no cut
+            srv._emit_screen("%1", self.snap(restored))
+            self.assertEqual(out.events("messages"), [])
+            srv._emit_screen("%1", self.snap(self.fixture("rewind-confirm-353.txt")))
+            srv._emit_screen("%1", self.snap(restored))
+            self.assertEqual(out.events("screen")[-1]["input"], "Reply with only the word BRAVO and nothing else.")
+            [ev] = out.events("messages")
+            self.assertTrue(ev["initial"])
+            self.assertEqual([m["text"] for m in ev["messages"]], ["Reply with only the word ALPHA and nothing else.", "ALPHA"])
+            srv._emit_screen("%1", self.snap(restored))
+            self.assertEqual(len(out.events("messages")), 1)  # once
+            out2 = CaptureOut()
+            srv2 = tdroid_agent.Server(stdin=io.StringIO(), stdout=out2)
+            srv2._panes_cache = [{"id": "%1", "claude": {"sessionId": "s", "transcript": path}}]
+            srv2._open_pane = "%1"
+            with mock.patch.object(tdroid_agent, "find_transcript", return_value=path):
+                srv2._attach_transcript()
+            [ev] = out2.events("messages")
+            self.assertEqual(len(ev["messages"]), 2)
+
+    def test_send_replace_clears_the_input_first(self):
+        """`replace`: Down to the box's last row, End, Ctrl+U for each row and line break, then the paste.
+        A line that won't clear sends nothing and says so (an `error` event: the app ignores replies)."""
+        full = self.box("❯ first row", "  second row")
+        empty = self.box("❯ ")
+        snaps = [dict(self.snap(full), cursor={"x": 5, "y": 3}), self.snap(empty)]
+        sent = []
+
+        def run(*args, **kw):
+            sent.append(args)
+            return ""
+        srv, out = self.server(os.devnull)
+        with mock.patch.object(tdroid_agent, "snapshot_pane", side_effect=lambda p: snaps.pop(0) if len(snaps) > 1 else snaps[0]), \
+                mock.patch.object(tdroid_agent, "tmux_run", side_effect=run), mock.patch.object(tdroid_agent.time, "sleep"):
+            srv._handle_request(json.dumps({"id": 1, "op": "send", "pane": "%1", "text": "ECHO", "replace": True}))
+            srv._drain_inputs()
+        self.assertEqual(sent[0], ("send-keys", "-t", "%1", "--", "Down", "C-e") + ("C-u",) * 5)
+        self.assertEqual([a[0] for a in sent[1:]], ["load-buffer", "paste-buffer", "send-keys"])
+        snaps[:] = [self.snap(full)]
+        sent.clear()
+        with mock.patch.object(tdroid_agent, "snapshot_pane", side_effect=lambda p: snaps[0]), \
+                mock.patch.object(tdroid_agent, "tmux_run", side_effect=run), mock.patch.object(tdroid_agent.time, "sleep"):
+            srv._handle_request(json.dumps({"id": 2, "op": "send", "pane": "%1", "text": "ECHO", "replace": True}))
+            srv._drain_inputs()
+        self.assertEqual([a[0] for a in sent], ["send-keys", "send-keys"])  # two tries, no paste
+        self.assertEqual(out.events("error")[-1]["where"], "send")
+        reply = [r for r in map(json.loads, out.lines) if r.get("id") == 2][0]
+        self.assertFalse(reply["ok"])
+
+
+class TestRewindAgyCodex(unittest.TestCase):
+    """agy's and Codex's rewinds in the chat at once, the message Codex's rewind highlights, agy's input
+    line, and Codex's live block at a turn's start. Shapes from agy 1.6.1 and codex-cli 0.179 test sessions."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        conv = "c0ffee00-0000-4000-8000-000000000001"
+        logs = os.path.join(self.dir, "brain", conv, ".system_generated", "logs")
+        os.makedirs(logs)
+        os.makedirs(os.path.join(self.dir, "conversations"))
+        self.path = os.path.join(logs, "transcript_full.jsonl")
+        self.db = os.path.join(self.dir, "conversations", conv + ".db")
+        ask = lambda i, w: agy_step(i, "USER_INPUT", "USER_EXPLICIT", content=f"<USER_REQUEST>\nReply {w}\n</USER_REQUEST>")
+        with open(self.path, "w") as f:
+            f.write(ask(0, "apple") + agy_step(1, "PLANNER_RESPONSE", content="apple") + ask(2, "cherry")
+                    + agy_step(3, "PLANNER_RESPONSE", tool_calls=[{"name": "run_command", "args": {"CommandLine": "sleep 30"}}]))
+        self.steps(range(5))  # the database has the running step 4 too
+        p = mock.patch.object(tdroid_agent, "REWIND_FILE", os.path.join(self.dir, "rewind.json"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def steps(self, idx):
+        """agy's conversation database: its `steps` table holds the steps the conversation keeps."""
+        import sqlite3
+        c = sqlite3.connect(self.db)
+        c.execute("CREATE TABLE IF NOT EXISTS steps (idx integer, PRIMARY KEY (idx))")
+        c.execute("DELETE FROM steps")
+        c.executemany("INSERT INTO steps VALUES (?)", [(i,) for i in idx])
+        c.commit()
+        c.close()
+
+    def texts(self, msgs):
+        return [m["text"] or m["tool"]["summary"] for m in msgs]
+
+    def test_db_cut(self):
+        n = tdroid_agent.normalizer_for(self.path)
+        msgs, _ = n.read_tail(50)
+        self.assertEqual(self.texts(msgs), ["Reply apple", "apple", "Reply cherry", "sleep 30"])
+        self.assertEqual(tdroid_agent.agy_db_max(self.path), 4)
+        self.assertFalse(n.db_cut(4))  # the database is ahead of the transcript in a turn
+        self.steps(range(2))  # rewound to before "Reply cherry"
+        self.assertFalse(n.db_cut())  # no picker seen (no floor): agy's database can lag with no rewind
+        self.assertFalse(n.db_cut(1))  # not below where it was when the picker opened
+        self.assertTrue(n.db_cut(4))
+        msgs, _ = n.read_tail(50)
+        self.assertEqual(self.texts(msgs), ["Reply apple", "apple"])  # the running card is gone with its branch
+        self.steps([])  # to before the first message
+        self.assertTrue(n.db_cut(4))
+        self.assertEqual(n.read_tail(50)[0], [])
+        os.remove(self.db)
+        self.assertIsNone(tdroid_agent.agy_db_max(self.path))
+
+    def test_report_first_after_a_rewind(self):
+        """agy 1.6.1, rewound while a command ran in the background: the task's report came first, under the
+        rewound message's index, then your message. A step on an index the branch has is a rewind too (the
+        abandoned turn showed again, its card done)."""
+        n = tdroid_agent.normalizer_for(self.path)
+        _, off = n.read_tail(50)
+        with open(self.path, "a") as f:
+            f.write(agy_step(4, "GENERIC", status="RUNNING",
+                             content="running as a background task with task id: c/task-4"))
+            f.write(agy_step(2, "SYSTEM_MESSAGE", content="[Message] sender=c/task-4\nslept", created_at="2026-11-27T06:45:00Z"))
+            f.write(agy_step(3, "USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nReply plum\n</USER_REQUEST>",
+                             created_at="2026-11-27T06:45:00Z"))
+        n.read_forward_from(off)
+        self.assertTrue(n.branched)
+        msgs, _ = tdroid_agent.normalizer_for(self.path).read_tail(50)
+        self.assertEqual(self.texts(msgs), ["Reply apple", "apple", "Reply plum"])
+
+    def agy_server(self):
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        srv._open_pane, srv._transcript_path = "%1", self.path
+        srv._panes_cache = [{"id": "%1", "claude": {"harness": "agy", "sessionId": "c", "transcript": True}}]
+        srv._transcript_norm = tdroid_agent.normalizer_for(self.path)
+        srv._transcript_offset = srv._transcript_norm.read_tail(50)[1]
+        return srv, out
+
+    def snap(self, text):
+        return {"text": text, "width": 100, "height": 30, "cursor": {"x": 0, "y": 0}, "prompt": None, "status": None,
+                "alt": False, "mouse": False, "historySize": 0, "historyLimit": 0}
+
+    def test_rewind_cuts_the_chat_at_once(self):
+        """The picker closes: the chat ends where agy's database does, at once (it lagged until the next
+        message, a `sleep 30` card spinning). A step of the abandoned turn written late stays out; your
+        next message (it reuses the index) shows; a new helper agrees."""
+        srv, out = self.agy_server()
+        idle = "\n".join(["─" * 100, "> Reply cherry", "─" * 100, "  auto · Gemini Neon · medium"])
+        srv._emit_screen("%1", self.snap(agy_fixture("rewind-chat-1.6.1.txt")))
+        self.steps(range(2))
+        srv._emit_screen("%1", self.snap(idle))
+        self.assertEqual(out.events("screen")[-1]["input"], "Reply cherry")
+        srv._poll_transcript()
+        [ev] = out.events("messages")
+        self.assertEqual((ev["initial"], self.texts(ev["messages"])), (True, ["Reply apple", "apple"]))
+        with open(self.path, "a") as f:  # the abandoned turn's reply, written after the rewind
+            f.write(agy_step(5, "PLANNER_RESPONSE", content="stray"))
+        srv._rewind_check_until = 0
+        srv._poll_transcript()
+        self.assertEqual(self.texts(out.events("messages")[-1]["messages"]), ["Reply apple", "apple"])
+        out2 = CaptureOut()  # a new helper (it restarts with every connection)
+        srv2 = tdroid_agent.Server(stdin=io.StringIO(), stdout=out2)
+        srv2._panes_cache, srv2._open_pane = srv._panes_cache, "%1"
+        with mock.patch.object(tdroid_agent, "find_transcript", return_value=self.path):
+            srv2._attach_transcript()
+        self.assertEqual(self.texts(out2.events("messages")[-1]["messages"]), ["Reply apple", "apple"])
+        with open(self.path, "a") as f:
+            f.write(agy_step(2, "USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nReply date\n</USER_REQUEST>",
+                             created_at="2026-11-27T06:45:00Z"))
+        self.steps(range(3))
+        srv._poll_transcript()
+        self.assertEqual(self.texts(out.events("messages")[-1]["messages"]), ["Reply apple", "apple", "Reply date"])
+
+    def test_lagging_database_cuts_nothing(self):
+        """agy's database can trail its transcript by a whole exchange with no rewind (a live pane, 2026-12-20:
+        709 vs 714). Opening the pane, or the transcript growing, must not cut the chat there."""
+        srv, out = self.agy_server()
+        self.steps(range(3))  # behind the transcript, no picker shown
+        with open(self.path, "a") as f:
+            f.write(agy_step(5, "PLANNER_RESPONSE", content="later"))
+        srv._poll_transcript()
+        self.assertIn("later", self.texts(out.events("messages")[-1]["messages"]))
+        out2 = CaptureOut()
+        srv2 = tdroid_agent.Server(stdin=io.StringIO(), stdout=out2)
+        srv2._panes_cache, srv2._open_pane = srv._panes_cache, "%1"
+        with mock.patch.object(tdroid_agent, "find_transcript", return_value=self.path):
+            srv2._attach_transcript()
+        self.assertIn("later", self.texts(out2.events("messages")[-1]["messages"]))
+
+    def test_agy_input(self):
+        """agy's input box (agy 1.6.1): the lowest "> " row between two rules (a rule tops each of your
+        messages too), rows wrapped at the width less 4, a grey placeholder; `replace` empties it with C-u."""
+        rule, short = "─" * 100, "─" * 60
+        ph = "\n".join([short, "\x1b[1m\x1b[34m> Reply apple\x1b[0m", "", "  apple", "", rule,
+                        "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m",
+                        rule, "? for shortcuts   auto · Gemini Neon · xhigh"])
+        self.assertEqual(tdroid_agent.parse_input(ph, "agy"), "")
+        row = "x" * 90 + " word"  # 95 columns, then "it": past 96
+        draft = ph.replace("\x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m",
+                           row + "\n  it wraps\n  second line")
+        self.assertEqual(tdroid_agent.parse_input(draft, "agy"), row + " it wraps\nsecond line")
+        self.assertIsNone(tdroid_agent.parse_input("\n".join(ph.split("\n")[:6]), "agy"))  # no input box: not an echo
+
+    def test_esc_esc_has_a_gap(self):
+        """The Agent menu's Esc Esc as one `keys` op: back to back, agy 1.6.1 read them as one Alt+Esc and its
+        rewind picker never opened (50 ms apart it opens). Other keys go out at once."""
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        calls = []
+        with mock.patch.object(tdroid_agent, "tmux_run", side_effect=lambda *a, **k: calls.append(a[-1]) or ""), \
+                mock.patch.object(tdroid_agent.time, "sleep", side_effect=lambda s: calls.append(s)):
+            srv._handle_request(json.dumps({"id": 1, "op": "keys", "pane": "%1", "keys": ["Escape", "Escape", "Down", "Down"]}))
+            srv._drain_inputs()
+        self.assertEqual(calls, ["Escape", tdroid_agent.ESC_GAP, "Escape", "Down", "Down"])
+
+    def test_codex_backtrack_highlight(self):
+        """The message Codex's rewind highlights (reverse video, carried over a wrapped row) heads the card's
+        detail (the card never said which one it was)."""
+        screen = ("\x1b[1;2m› \x1b[0m\x1b[38;5;255mReply alpha\x1b[0m\n\n"
+                  "\x1b[1;2m› \x1b[0;7m\x1b[38;5;255m\x1b[48;5;238mReply with a long message that\n"
+                  "  wraps here\x1b[0m\x1b[38;5;7m dim\n\x1b[38;5;7m\x1b[48;2;1;7;7m not reversed\x1b[0m\n")
+        self.assertEqual(tdroid_agent.codex_backtrack_pick(screen), "Reply with a long message that wraps here")
+        self.assertIsNone(tdroid_agent.codex_backtrack_pick("› Reply alpha\n"))
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        srv._open_pane, srv._transcript_path = "%1", os.devnull
+        srv._panes_cache = [{"id": "%1", "claude": {"harness": "codex"}}]
+        srv._transcript_norm = tdroid_agent.CodexNormalizer(os.devnull)
+        with open(os.path.join(CODEX_FIXTURES, "backtrack-0.179.txt")) as f:
+            bt = f.read().replace("› Reply with just ok", "› \x1b[0;7mReply with just ok\x1b[0m")
+        srv._emit_screen("%1", dict(self.snap(bt), prompt=tdroid_agent.parse_prompt(tdroid_agent.ANSI_RE.sub("", bt), "codex")))
+        self.assertTrue(out.events("screen")[-1]["prompt"]["detail"].startswith("Highlighted: Reply with just ok\n"))
+        self.assertEqual(srv._rewind_check_until, 0)
+        srv._emit_screen("%1", self.snap("› Reply with just ok\n"))  # rewound: the pane refresh comes within a second
+        self.assertGreater(srv._rewind_check_until, time.monotonic())
+
+    def test_codex_live_at_a_turns_start(self):
+        """The session file has the previous message for a moment after Codex draws the new one: the block
+        starts under the new echo (it repeated the previous turn for up to 2.6 s)."""
+        prev = "\n› Reply with alpha\n\n• alpha\n\n  Worked for 3s • 5:53 PM\n\n› Reply with bravo and\n  more\n\n"
+        self.assertEqual(tdroid_agent.codex_live(prev + "• Working (1s • esc to interrupt)\n\n› Ask\n", "Reply with alpha"),
+                         (None, False))
+        self.assertEqual(tdroid_agent.codex_live(prev + "• bra\n\n› Ask\n", "Reply with alpha"), ("• bra", True))
+        self.assertEqual(tdroid_agent.codex_live(prev + "• bra\n\n› Ask\n", "Reply with bravo and more"), ("• bra", True))
 
 
 class TestAskQuestionFromTranscript(unittest.TestCase):
@@ -5499,6 +6970,7 @@ class TestAskQuestionFromTranscript(unittest.TestCase):
         """An exception while enriching sends the screen-parsed prompt and keeps screen events going."""
         out = io.StringIO()
         srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        srv._panes_cache = [{"id": "%1", "claude": {"harness": "claude"}}]
         srv._transcript_norm = tdroid_agent.TranscriptNormalizer(self.path)
         srv._transcript_path = self.path
         snap = {"text": "x", "width": 80, "height": 24, "cursor": [0, 0], "prompt": self.screen,
@@ -5525,6 +6997,7 @@ class TestAskQuestionFromTranscript(unittest.TestCase):
         srv.ASK_READ_EVERY = 0
         srv._open_pane, srv._transcript_path = "%1", self.path
         srv._transcript_norm = tdroid_agent.TranscriptNormalizer(self.path)
+        srv._panes_cache = [{"id": "%1", "claude": {"harness": "claude"}}]
         with open(os.path.join(CLAUDE_FIXTURES, "askq-preview-4.txt")) as f:
             snap = {"text": f.read(), "width": 80, "height": 24, "cursor": {"x": 0, "y": 0}, "prompt": self.screen,
                     "status": None, "alt": True, "mouse": False, "historySize": 0, "historyLimit": 0}
@@ -5722,6 +7195,155 @@ class TestNewPaneCommand(unittest.TestCase):
         self.assertIn("window-2", tmux("capture-pane", "-p", "-t", win))
         r = call(3, op="open", pane="%999")  # a pane that's gone: the open still answers
         self.assertTrue(r["ok"], r)
+
+
+class TestNamesInTmuxFormats(unittest.TestCase):
+    """tmux expands formats in the names and folders it is given: ours must arrive as they are."""
+
+    def test_names_and_folders(self):
+        kill_test_server()
+        self.addCleanup(kill_test_server)
+        root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        tmux("new-session", "-d", "-s", "first", "-x", "200", "-y", "50", "-c", root)
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+
+        def call(**req):
+            srv._handle_request(json.dumps({"id": 1, **req}))
+            r = json.loads(out.lines[-1])
+            self.assertTrue(r["ok"], r)
+            return r
+
+        def shows(pane, fmt):
+            return tmux("display-message", "-p", "-t", pane, fmt).rstrip("\n")
+        for name in ("#(touch ran)", "#{pane_id}", "C# notes", "a##b", "#[fg=red]x", "##[x", "a#,b}", "#S", "#", "end;", "-x"):
+            with self.subTest(name):
+                folder = os.path.join(root, name)
+                os.mkdir(folder)
+                win = call(op="new-window", session="first", cwd=folder, name=name)["pane"]
+                split = call(op="split-pane", pane=win)["pane"]  # in the pane's own folder
+                given = call(op="split-pane", pane=win, cwd=folder)["pane"]
+                new = call(op="new-session", name=name, cwd=folder)
+                for p in (win, split, given, new["pane"]):
+                    for _ in range(50):  # the new process may not have changed to its folder yet
+                        if shows(p, "#{pane_current_path}") == folder:
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(shows(p, "#{pane_current_path}"), folder)
+                self.assertEqual((shows(win, "#{window_name}"), shows(new["pane"], "#{session_name}")), (name, name))
+                self.assertEqual([p["id"] for p in tdroid_agent.list_panes(name)], [new["pane"]])
+                call(op="rename-window", pane=win, name="other")
+                call(op="rename-window", pane=win, name=name)
+                self.assertEqual(shows(win, "#{window_name}"), name)
+                tmux("kill-window", "-t", win)
+        found = [f for d, _, files in os.walk(root) for f in files]
+        self.assertEqual(found, [])  # no `touch` ran
+
+
+class TestPaneListing(unittest.TestCase):
+    """list_panes: each pane once, its screens in one run, and only of the session chosen now."""
+
+    def setUp(self):
+        kill_test_server()
+        self.addCleanup(kill_test_server)
+        tmux("new-session", "-d", "-s", "a", "-x", "80", "-y", "24", "printf 'one\\n\\ntwo'; exec sleep 99")
+        tmux("new-window", "-d", "-t", "a:", "printf three; exec sleep 99")
+        self.ids = tmux("list-panes", "-s", "-t", "a", "-F", "#{pane_id}").split()
+        wait_for_text(self.ids[0], "two")
+        wait_for_text(self.ids[1], "three")
+
+    def test_linked_windows_and_grouped_sessions(self):
+        tmux("new-session", "-d", "-s", "group", "-t", "a")
+        tmux("new-session", "-d", "-s", "other")
+        tmux("link-window", "-s", "a:0", "-t", "other:7")
+        everything = sorted(set(tmux("list-panes", "-a", "-F", "#{pane_id}").split()))
+        self.assertEqual(sorted(p["id"] for p in tdroid_agent.list_panes()), everything)
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        srv._session = "a"
+        srv._emit_panes([])
+        self.assertEqual(sorted(out.events("panes")[0]["paneIds"]), everything)
+
+    def test_capture_screens(self):
+        """The same text as one capture each; panes after a closed one are left out, not mixed up."""
+        single = {i: tmux("capture-pane", "-p", "-t", i) for i in self.ids}
+        self.assertEqual(tdroid_agent.capture_screens(self.ids), single)
+        self.assertEqual(tdroid_agent.capture_screens([self.ids[0], "%99", self.ids[1]]), {self.ids[0]: single[self.ids[0]]})
+
+    def test_listing_overtaken_by_a_session_switch(self):
+        """The poll thread's listing of all sessions, done after op `session` switched, is dropped."""
+        tmux("new-session", "-d", "-s", "other")
+        out = CaptureOut()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=out)
+        real = tdroid_agent.list_panes
+
+        def slow(session=None):
+            panes = real(session)
+            if session is None:
+                srv._handle_request(json.dumps({"id": 1, "op": "session", "session": "a"}))
+            return panes
+        with mock.patch.object(tdroid_agent, "list_panes", slow):
+            srv._refresh_panes()
+        self.assertEqual([[p["id"] for p in e["panes"]] for e in out.events("panes")], [self.ids])
+        self.assertEqual([p["id"] for p in srv._panes_cache], self.ids)
+        self.assertEqual(set(srv._pane_activity), set(self.ids))
+
+
+class TestSavedNames(unittest.TestCase):
+    """A transcript's title survives the helper: the next one reads only what was appended."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for k, v in (("NAMES_FILE", os.path.join(self.dir, "c", "names.json")), ("NAME_SAVE", 1), ("NAME_CHUNK", 64)):
+            p = mock.patch.object(tdroid_agent, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.path = os.path.join(self.dir, "s.jsonl")
+
+    def write(self, *lines, mode="a"):
+        with open(self.path, mode) as f:
+            f.writelines(json.dumps(l) + "\n" for l in lines)
+
+    def name(self):
+        """As a new helper sees it."""
+        tdroid_agent._name_cache.clear()
+        tdroid_agent._names_saved = None
+        return tdroid_agent.get_session_name("s", self.path)
+
+    def test_names(self):
+        filler = {"type": "user", "text": "x" * 300}  # longer than a chunk
+        self.write(filler, {"type": "ai-title", "aiTitle": "ai"}, filler)
+        self.assertEqual(self.name(), "ai")
+        self.assertEqual(os.stat(tdroid_agent.NAMES_FILE).st_mode & 0o777, 0o600)
+        with mock.patch.object(tdroid_agent, "_apply_title", side_effect=AssertionError("read again")):
+            self.assertEqual(self.name(), "ai")
+            self.write(filler)
+            self.assertEqual(self.name(), "ai")
+        self.write({"type": "custom-title", "customTitle": "mine"}, {"type": "ai-title", "aiTitle": "later"})
+        self.assertEqual(self.name(), "mine")
+        self.write(filler, {"type": "ai-title", "aiTitle": "new"}, *[filler] * 9, mode="w")  # same inode, rewritten, longer
+        self.assertEqual(self.name(), "new")
+        with open(self.path, "a") as f:
+            f.write('{"type": "custom-title", "customTitle": "half')  # being written
+        self.assertEqual(self.name(), "new")
+        with open(self.path, "a") as f:
+            f.write(' done"}\n')
+        self.assertEqual(tdroid_agent.get_session_name("s", self.path), "half done")
+        with open(tdroid_agent.NAMES_FILE, "w") as f:
+            f.write('{"%s": [1, 2]}' % self.path)
+        self.assertEqual(self.name(), "half done")
+
+
+class TestHalfEmoji(unittest.TestCase):
+    """A lone surrogate (JSON's "\\ud83d") can't be written as UTF-8: it goes out as U+FFFD."""
+
+    def test_emit(self):
+        raw = io.BytesIO()
+        srv = tdroid_agent.Server(stdin=io.StringIO(), stdout=io.TextIOWrapper(raw, encoding="utf-8"))
+        srv.emit({"text": "cut \ud83d and whole \U0001f600 \u00e9"})
+        self.assertEqual(json.loads(raw.getvalue()), {"text": "cut \ufffd and whole \U0001f600 \u00e9"})
 
 
 class TestSessions(unittest.TestCase):

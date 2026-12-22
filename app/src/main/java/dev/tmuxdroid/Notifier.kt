@@ -17,7 +17,7 @@ class Notifier(private val context: Context) {
     init {
         nm.createNotificationChannel(
             NotificationChannel(PANES, "Pane alerts", NotificationManager.IMPORTANCE_HIGH)
-                .apply { description = "A Claude pane needs you or finished its turn" }
+                .apply { description = "An agent pane (Claude, Codex, agy, pi) needs you or finished its turn" }
         )
         nm.createNotificationChannel(
             NotificationChannel(SERVICE, "Background connection", NotificationManager.IMPORTANCE_MIN)
@@ -60,7 +60,7 @@ class Notifier(private val context: Context) {
         return Notification.Builder(context, SERVICE)
             .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
             .setContentTitle("Watching tmux panes")
-            .setContentText("You'll be notified when a Claude pane needs you")
+            .setContentText("You'll be notified when an agent pane needs you")
             .setContentIntent(pi)
             .setOngoing(true)
             .build()
