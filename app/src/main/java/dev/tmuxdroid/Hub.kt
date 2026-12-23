@@ -1178,7 +1178,7 @@ class Hub(private val app: Application) {
      * its path there. A common-format image up to 3.5 MB that is upright goes as it is; any other image
      * (larger, HEIC, or turned by EXIF) is re-encoded as an upright JPEG with its long side at most
      * 2048 px, decoded from a stream with sampling. Any other file goes as it is, keeping its extension.
-     * Limits ([uploadRefusal]): images up to 60 MB, other files up to 20 MB, checked before reading.
+     * Limits ([uploadRefusal]): images up to 60 MB, other files up to 256 MB, checked before reading.
      */
     private suspend fun upload(server: String, uri: Uri, f: PickedFile): String {
         uploadRefusal(f.image, f.size)?.let { throw AgentError(it) }
@@ -1198,7 +1198,7 @@ class Hub(private val app: Application) {
             ?: android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(f.mime) ?: "bin"
         val input = cr.openInputStream(uri) ?: throw AgentError("can't read the file")
         return input.use {
-            sendUpload(c, server, version, "file.$ext", CappedInputStream(it, UPLOAD_FILE_MAX, "file too large (over 20 MB)"), f.size)
+            sendUpload(c, server, version, "file.$ext", CappedInputStream(it, UPLOAD_FILE_MAX, "file too large (over 256 MB)"), f.size)
         }
     }
 

@@ -200,6 +200,8 @@ data class Screen(
     val status: String? = null,
     /** Claude's or Codex's input line: "" when empty, null when no input box shows (a menu, another agent). */
     val input: String? = null,
+    /** Text in the input line that the helper can't give whole (some rows of a long one, a paste's label): said, never taken to edit. */
+    val inputPart: String? = null,
     /** pi only, while it works: its screen rows for the turn in progress (not yet in its session file). */
     val live: String? = null,
     /** A full-screen program (alternate screen): no scrollback. */

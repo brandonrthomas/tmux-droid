@@ -94,7 +94,7 @@ Writes:
   - `activity.json` (with `activity.json.lock`): each pane's last activity time, screen hash and alternate-screen flag, so a restarted helper keeps the inbox order. See [architecture.md → Activity](architecture.md#activity-inbox-sort).
   - `names.json` (mode 600): Claude session names by transcript path, so a new connection doesn't read every transcript again.
   - `rewind.json`: for the 50 sessions last seen rewound, the session file's path and two message ids, so a restarted helper still hides the abandoned messages.
-  - `uploads/` (mode 700): files sent from the app, mode 600, at most 20 MB each. Every `upload` request first deletes files older than a week there, and parts of unfinished uploads (`.part-*`) untouched for an hour. Nothing else cleans up: without another upload they stay.
+  - `uploads/` (mode 700): files sent from the app, mode 600, at most 256 MB each. Every `upload` request first deletes files older than a week there, and parts of unfinished uploads (`.part-*`) untouched for an hour. Nothing else cleans up: without another upload they stay.
   - Short-lived temporary files for the first two, renamed into place.
 - A folder, only when the app asks (`make-dir`, in the folder picker).
 - Nothing in the agents' own files. (SQLite may create its `-shm` and `-wal` side files beside agy's database when the helper reads it and agy doesn't have it open.)

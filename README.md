@@ -6,7 +6,7 @@ An Android app that shows the panes of remote tmux servers as chat threads. It i
 - Every other pane shows its screen text, with colours.
 - You type into a composer, and the text is pasted into the pane.
 
-App 0.4.0-beta.1, helper 0.4.0, protocol v1. The phone needs Android 12 or newer.
+App 0.4.0-beta.2, helper 0.4.0, protocol v1. The phone needs Android 12 or newer.
 
 > **Beta.** tmux-droid started as a personal project and is used daily by its author, but it has rough edges: agent harnesses change their screens and session files often, and some matching between panes and sessions is still heuristic. Issues and reports are welcome.
 

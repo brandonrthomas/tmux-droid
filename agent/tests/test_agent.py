@@ -4618,6 +4618,56 @@ class TestQueuedMessages(unittest.TestCase):
         self.assertEqual(f("first part", "", "second part"), "first part\n\nsecond part")
         self.assertEqual(tdroid_agent.classify_screen_state(tdroid_agent.ANSI_RE.sub("", screen("a draft")), "codex"), "idle")
 
+    def test_model_and_effort_set_by_a_command(self):
+        """After /model the header kept the last reply's model until Claude's next one."""
+        n = tdroid_agent.TranscriptNormalizer("/nonexistent")
+        def after(out, **k):
+            text = f"<local-command-stdout>{out}</local-command-stdout>"
+            n.normalize_line(json.dumps(dict({"type": "user", "uuid": "u", "message": {"role": "user", "content": text}}, **k)))
+            return n.model, n.effort
+        n.normalize_line(json.dumps({"type": "assistant", "uuid": "a", "effort": "high", "message": {"id": "m", "role": "assistant", "model": "claude-fable-5-2", "content": []}}))
+        self.assertEqual(after("Kept model as `Fable 5.2`"), ("claude-fable-5-2", "high"))
+        self.assertEqual(after("Set effort level to max (this session only): Maximum capability"), ("claude-fable-5-2", "max"))
+        self.assertEqual(after("Set model to \x1b[1mOpus 5.6\x1b[22m and saved as your default for new sessions"), ("Opus 5.6", None))
+        self.assertEqual(after("Set model to `Haiku 5.5` for this session only with `xhigh` effort"), ("Haiku 5.5", "xhigh"))
+        self.assertEqual(after("Set model to `Opus 5.6 (default)` and saved as your default for new sessions · `max` effort for this session only"), ("Opus 5.6", "max"))
+        out = "<local-command-stdout>Set model to Sonnet 5.6 (1M context) and saved as your default for new sessions</local-command-stdout>"
+        self.assertEqual(after("", type="system", subtype="local_command", content=out, message=None), ("Sonnet 5.6 (1M context)", None))
+        n.normalize_line(json.dumps({"type": "assistant", "uuid": "b", "effort": "low", "message": {"id": "o", "role": "assistant", "model": "claude-opus-5-6", "content": []}}))
+        self.assertEqual((n.model, n.effort), ("claude-opus-5-6", "low"))
+
+    def test_long_text_back_in_claudes_input(self):
+        """Esc right after sending a long message: its input box scrolls ("─── ↑ 137 more ───") or shows a paste's
+        label. The first read as a busy line ("137 more"), and the text showed nowhere."""
+        msg = "\n".join(f"Line {i}: a plain sentence about plum number {i}." for i in range(1, 121)) + "\nThe very last line."
+        rule, foot = "─" * 60, "  user@host:~/p\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+        rows = ["  " + l for l in msg.split("\n")]
+        end = "● Stopped.\n\n─── ↑ 137 more " + "─" * 40 + "\n" + "\n".join(rows[-8:]) + f"\n{rule}\n{foot}"
+        middle = "● Stopped.\n\n─── ↑ 90 more " + "─" * 40 + "\n" + "\n".join(rows[60:68]) + "\n─── ↓ 47 more " + "─" * 40 + f"\n{foot}"
+        top = f"● Stopped.\n\n{rule}\n❯ " + "\n".join(rows[:8])[2:] + "\n─── ↓ 137 more " + "─" * 40 + f"\n{foot}"
+        label = f"● Stopped.\n\n{rule}\n❯ [Pasted text #1 +120 lines]\n{rule}\n{foot}"
+        for text, hidden in ((end, (137, 0)), (middle, (90, 47)), (top, (0, 137)), (label, (0, 0))):
+            self.assertEqual(tdroid_agent.classify_screen_state(text), "idle")
+            self.assertIsNone(tdroid_agent.parse_status(text, "claude"))
+            self.assertEqual(tdroid_agent.input_hidden(text), hidden)
+            held = tdroid_agent.parse_input(text, "claude")
+            self.assertTrue(held)
+            self.assertEqual(tdroid_agent.whole_input(held, any(hidden), ["Another message", msg, "older"]), msg)
+            self.assertIsNone(tdroid_agent.whole_input(held, any(hidden), ["Another message"]))
+        f = tdroid_agent.whole_input
+        self.assertEqual(f("see [Pasted text #2 +2 lines] ok?", False, ["see a\nb\nc ok?"]), "see a\nb\nc ok?")
+        self.assertIsNone(f("see [Pasted text #2 +3 lines] ok?", False, ["see a\nb\nc ok?"]))
+        self.assertEqual(f("[Pasted text #1]", False, ["two\nlines", "one long line"]), "one long line")
+        self.assertIsNone(f("[Image #1] what is this", False, ["what is this"]))  # the image would be lost
+
+    def test_claudes_shell_mode(self):
+        """`!` typed first in Claude turns its prompt into "!": it read "unknown", with no word that a message
+        sent there would run as a command."""
+        rule = "─" * 60
+        for row, held in (("! ", "!"), ("! ls -a", "! ls -a"), ("❯ ", "")):
+            text = f"● Done.\n\n{rule}\n{row}\n{rule}\n  ! for shell mode\n"
+            self.assertEqual((tdroid_agent.classify_screen_state(text), tdroid_agent.parse_input(text, "claude")), ("idle", held))
+
     def test_several_queued_commands(self):
         """Claude puts its "Queued" row under the last one only: all showed as "(queued message)"."""
         out = CaptureOut()
@@ -6347,12 +6397,14 @@ class TestLiveMenuOnly(unittest.TestCase):
             self.assertEqual(self.state(f"{rule}\n\n hi\n\n{rule}\n{box}\n{rule}\n/home/user\n0.0%/32k (auto)", "pi"), "idle", box)
 
     def test_agy_background_agents_under_the_box(self):
-        """agy lists its running background agents under its input box, between rules: any number is idle. A
-        menu there, readable or not, still wins, also with that list under it."""
+        """agy lists its running background agents and tasks under its input box, between rules: any number is
+        idle. A menu there, readable or not, still wins, also with that list under it."""
         text = any_fixture("agy", "background-agents.txt")
         rows = [l for l in text.split("\n") if l.startswith("  ● ")]
-        for n in (1, 2, 6):
-            tasks = "\n".join((rows * 3)[:n])
+        running = [f"  ● [{t}] /home/user/project/.venv/bin/python -m server --port 8666 --map_p... running"
+                   for t in ("13:34:28", "03:33:18", "21:46:50")]
+        for n, listed in ((1, rows), (2, rows), (6, rows * 3), (3, running), (4, running[:2] + rows)):
+            tasks = "\n".join(listed[:n])
             shown = text.replace("\n".join(rows), tasks)
             self.assertEqual((self.state(shown, "agy"), tdroid_agent.parse_input(shown, "agy")), ("idle", ""), n)
             for quoted in QUOTED.values():

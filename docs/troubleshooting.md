@@ -78,7 +78,7 @@ The server's status shows in the inbox header (`○ name (status)`), on its card
 **`the helper on … takes files up to 4 MB`**
 - That server's helper is older than 0.3.0 and takes an upload in one piece. Update the helper ([helper.md](helper.md)); 0.3.0 takes larger files in parts.
 
-**`file too large (over 20 MB)` / `image too large (over 60 MB)`**
+**`file too large (over 256 MB)` / `image too large (over 60 MB)`**
 - The limits for an attachment. Copy larger files to the server another way.
 
 **The thread stops updating**

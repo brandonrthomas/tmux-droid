@@ -610,9 +610,9 @@ class UploadTest {
     }
 
     @Test fun `size limits are checked before reading`() {
-        assertEquals("file too large (over 20 MB)", uploadRefusal(false, UPLOAD_FILE_MAX + 1))
+        assertEquals("file too large (over 256 MB)", uploadRefusal(false, UPLOAD_FILE_MAX + 1))
         assertNull(uploadRefusal(false, UPLOAD_FILE_MAX))
-        assertNull(uploadRefusal(true, UPLOAD_FILE_MAX + 1))  // images are shrunk
+        assertNull(uploadRefusal(true, UPLOAD_IMAGE_MAX))  // images are shrunk
         assertEquals("image too large (over 60 MB)", uploadRefusal(true, UPLOAD_IMAGE_MAX + 1))
         assertNull(uploadRefusal(false, null))  // unknown: the capped stream decides
     }
@@ -760,6 +760,8 @@ class WebUrlTest {
         assertNull(inputNote("Claude", old, adopted = old, draft = "edited", hidden = true))  // taken: Send replaces it
         assertNull(inputNote("Claude", old, null, "", hidden = false))  // the screen view shows the line itself
         assertEquals("In Claude's input line, not sent: “$old” (tap to edit it here)", inputNote("Claude", old, null, "", hidden = true))
+        assertEquals("In Claude's input line, not sent: “[Pasted text #1 +120 lines]” (too long to edit here: see Screen)",
+            inputNote("Claude", "[Pasted text #1 +120 lines]", null, "", hidden = true, whole = false))
         assertNull(inputNote("Claude", "", null, "", hidden = true))
         assertNull(inputNote("Claude", "", null, "ECHO", hidden = true))
         assertNull(inputNote("Claude", null, null, "ECHO", hidden = true))

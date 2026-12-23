@@ -46,7 +46,7 @@ The APK is `app/build/outputs/apk/debug/tmux-droid-debug.apk`.
 
 - `-PtdroidAppId=<id>` builds under another application id, to update an install made under an older one.
 - Release builds (`./gradlew assembleRelease`, minification off) are signed with the key named in a properties file outside the repo: `$TDROID_SIGNING`, else `~/.config/tmux-droid/signing.properties`, with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`. Without that file the release APK is unsigned. Keep a backup of the key: an app signed with another key can't update an installed one.
-- `versionName` is `0.4.0-beta.1`, `versionCode` 4, application id `dev.tmuxdroid`.
+- `versionName` is `0.4.0-beta.2`, `versionCode` 5, application id `dev.tmuxdroid`.
 
 ## Install
 

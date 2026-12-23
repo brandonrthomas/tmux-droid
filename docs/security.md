@@ -9,7 +9,7 @@
   - `http(s)` links go to the browser.
   - File links (`file:`, `sandbox:`, an editor's `vscode://file/…`, or a plain path) name a file on the **server**. A tap has the helper read it as the SSH user (regular files up to 50 MB), then you choose View or Download.
 - A viewed web page (`.html`) runs its scripts and can load things from the internet. It can't read the phone's files.
-- Uploads are bounded on the phone: files up to 20 MB, images up to 60 MB (large ones are re-encoded), one at a time per server, sent in 512 KiB parts. The size is checked before reading when Android knows it, else while reading.
+- Uploads are bounded on the phone: files up to 256 MB, images up to 60 MB (large ones are re-encoded), one at a time per server, sent in 512 KiB parts. The size is checked before reading when Android knows it, else while reading.
 
 ## App lock
 

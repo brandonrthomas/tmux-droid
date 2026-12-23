@@ -178,7 +178,7 @@ internal fun exifTransform(orientation: Int): Pair<Int, Boolean> = when (orienta
 // ---- uploads (Hub) ----
 
 /** Other files: at most this much. */
-internal const val UPLOAD_FILE_MAX = 20L * 1024 * 1024
+internal const val UPLOAD_FILE_MAX = 256L * 1024 * 1024
 /** Images: a source over this is refused (smaller ones are re-encoded when they don't go as they are). */
 internal const val UPLOAD_IMAGE_MAX = 60L * 1024 * 1024
 /** An image up to this, in [AS_IS_TYPES] and upright, goes as it is. */
@@ -197,7 +197,7 @@ internal fun chunkedUploads(helperVersion: String): Boolean = compareVersions(he
 internal fun uploadRefusal(image: Boolean, size: Long?): String? = when {
     size == null -> null
     image && size > UPLOAD_IMAGE_MAX -> "image too large (over 60 MB)"
-    !image && size > UPLOAD_FILE_MAX -> "file too large (over 20 MB)"
+    !image && size > UPLOAD_FILE_MAX -> "file too large (over 256 MB)"
     else -> null
 }
 
@@ -394,10 +394,10 @@ internal fun inputToAdopt(draft: String, live: Boolean, input: String?, armed: B
  * draft, that Send pastes after it; without one, that it is there at all ([hidden]: the chat view, where
  * the agent's own input line isn't on screen).
  */
-internal fun inputNote(agent: String, input: String?, adopted: String?, draft: String, hidden: Boolean): String? {
+internal fun inputNote(agent: String, input: String?, adopted: String?, draft: String, hidden: Boolean, whole: Boolean = true): String? {
     if (input.isNullOrEmpty() || adopted != null || (draft.isEmpty() && !hidden)) return null
     val held = "“${input.lineSequence().first().take(60)}”"
-    return if (draft.isEmpty()) "In $agent's input line, not sent: $held (tap to edit it here)"
+    return if (draft.isEmpty()) "In $agent's input line, not sent: $held (${if (whole) "tap to edit it here" else "too long to edit here: see Screen"})"
     else "$agent's input line already holds $held: Send adds to it"
 }
 

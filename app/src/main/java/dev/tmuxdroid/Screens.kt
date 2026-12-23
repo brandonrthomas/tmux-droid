@@ -621,7 +621,8 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
     }
     // Text that stays in the input line for a moment: what a Send pastes is there only until its Enter.
     var heldInput by remember(ref) { mutableStateOf<String?>(null) }
-    LaunchedEffect(ref, screen?.input) { heldInput = null; delay(800); heldInput = screen?.input }
+    val inputText = screen?.input ?: screen?.inputPart
+    LaunchedEffect(ref, inputText) { heldInput = null; delay(800); heldInput = inputText }
     val ctx = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     var agentMenu by remember { mutableStateOf(false) }
@@ -760,7 +761,7 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
                             if (!LocalLocked.current) DropdownMenu(expanded = agentMenu, onDismissRequest = { agentMenu = false }) {
                                 // Typed into an open menu, a command would land in it, and its Enter pick an option.
                                 // Typed after text in the input line (not the composer's), it would go out glued to it.
-                                val inputBusy = !screen?.input.isNullOrEmpty() && adopted == null
+                                val inputBusy = !inputText.isNullOrEmpty() && adopted == null
                                 if (menuUp) DropdownMenuItem(text = { Text(if (layoutUnknown) "Screen layout not recognised: check Screen" else "Close the menu on screen first", color = Tone.Muted) },
                                     onClick = {}, enabled = false)
                                 else if (inputBusy) DropdownMenuItem(text = { Text("Empty ${pane?.claude?.agentName}'s input line first", color = Tone.Muted) },
@@ -820,9 +821,9 @@ fun ThreadScreen(vm: Hub, ref: PaneRef, onBack: () -> Unit, onOpen: (PaneRef) ->
                     Modifier.clickable { draft = withReturned(); returned = "" })
                 if (layoutUnknown) Banner(LAYOUT_NOTE, color = Tone.NeedsYou)
                 attachNote?.let { Banner(it, Modifier.clickable { attachNote = null }) }
-                if (!live) inputNote(pane?.claude?.agentName ?: "The agent", if (draft.isEmpty()) heldInput else screen?.input, adopted, draft,
-                    hidden = isChat && !showScreen)?.let {
-                    Banner(it, Modifier.clickable(enabled = draft.isEmpty()) { heldInput?.let { t -> draft = t; adopted = t } }, color = Tone.NeedsYou)
+                if (!live) inputNote(pane?.claude?.agentName ?: "The agent", if (draft.isEmpty()) heldInput else inputText, adopted, draft,
+                    hidden = isChat && !showScreen, whole = screen?.inputPart == null)?.let {
+                    Banner(it, Modifier.clickable(enabled = draft.isEmpty() && screen?.inputPart == null) { heldInput?.let { t -> draft = t; adopted = t } }, color = Tone.NeedsYou)
                 }
                 uploadNotes[ref]?.let { Banner(it, Modifier.clickable { vm.clearUploadNote(ref) }) }
                 if (attachments.isNotEmpty()) AttachmentTray(attachments, onRemove = { vm.detach(ref, it) },

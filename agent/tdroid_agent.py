@@ -50,7 +50,8 @@ REWIND_CHECK_S = 4  # s after agy's or Codex's rewind closes: look for its cut e
 LIST_DIRS_MAX = 500  # list-dirs entries per reply
 
 UPLOAD_DIR = os.path.join(os.path.dirname(os.path.normpath(STATE_DIR)), "uploads")  # ~/.cache/tdroid/uploads
-UPLOAD_MAX = 20 * 1024 * 1024
+UPLOAD_MAX = 256 * 1024 * 1024
+IMAGE_MAX = 20 * 1024 * 1024  # an image shown in the chat: it is read whole
 UPLOAD_TOKEN_RE = re.compile(r"[A-Za-z0-9]{8,32}")  # a chunked upload's id (see Server._op_upload)
 UPLOAD_PART_MAX_AGE = 3600  # s: an unfinished chunked upload's part file untouched this long goes
 
@@ -1291,12 +1292,19 @@ def _is_rule(s, ch="─"):
     return bool(s) and s.startswith(ch * 3) and s.endswith(ch)
 
 
+# Claude's input box when its text is taller than it: "─── ↑ 137 more ───" / "─── ↓ 33 more ───" as its rules
+INPUT_MORE_RE = re.compile(r"^─+ [↑↓] (\d+) more ─+$")
+INPUT_LABEL_RE = re.compile(r"\[(?:Pasted text|Image) #\d+[^\]\n]*\]")  # what Claude shows for a long paste, an image
+
+
 def _input_box(lines, glyph="❯"):
     """The agent's input box, the lowest on screen: a ─ rule, a row starting with `glyph` (Claude's ❯,
     Codex's ›; the glyph alone when empty), the rows its text goes on to (indented 2, or blank), a ─
     rule. Returns (first text row, last text row), else None. `lines` as _normalize_screen gives them."""
     for i in range(len(lines) - 2, 0, -1):
-        if (lines[i] == glyph or lines[i].startswith(glyph + " ")) and _is_rule(lines[i - 1]):
+        if _is_rule(lines[i - 1]) and (lines[i] == glyph or lines[i].startswith(glyph + " ") or (
+                glyph == "❯" and (lines[i] == "!" or lines[i].startswith("! "))) or (  # Claude's shell mode
+                glyph == "❯" and "↑" in lines[i - 1] and INPUT_MORE_RE.match(lines[i - 1]) and lines[i][:2] in ("", "  "))):
             j = i + 1
             while j < len(lines) and (not lines[j] or lines[j].startswith("  ")):
                 j += 1
@@ -1310,7 +1318,8 @@ def _input_box_below(lines, end):
     return _input_box(lines[end + 1:]) is not None
 
 
-AGY_AGENT_ROW_RE = re.compile(r"^  ● [^\s(]+\(")  # "  ● Bash(sleep 60)  running…": a background agent, listed under the box
+# Listed under the box: a background agent "  ● Agent(…)  in progress…", a running task "  ● [13:34:28] <command> running"
+AGY_AGENT_ROW_RE = re.compile(r"^  ● (?:[^\s(]+\(|\[\d\d:\d\d:\d\d\] )")
 
 
 def _agy_footer_only(rows):
@@ -1409,7 +1418,33 @@ def parse_input(text, harness):
     for prev, row in zip(rows, rows[1:]):
         word = row.split()[0] if row.strip() else ""
         out += (" " if word and prev and len(prev) + 1 + len(word) > width - INPUT_MARGIN[harness] else "\n") + row
-    return out.rstrip()
+    # Claude's shell mode ("! " typed first): what is sent there runs as a command, so the "!" counts as text
+    return ("! " + out).rstrip() if harness == "claude" and lines[first].startswith("!") else out.rstrip()
+
+
+def input_hidden(text):
+    """(rows above, rows below) of Claude's input that its box doesn't show; (0, 0): all of it is on screen."""
+    lines = _normalize_screen(ANSI_RE.sub("", text))
+    box = _input_box(lines)
+    return tuple(int(m[1]) if m else 0 for m in (INPUT_MORE_RE.match(lines[k]) for k in (box[0] - 1, box[1] + 1))) if box else (0, 0)
+
+
+def whole_input(held, part, messages):
+    """The message (of `messages`, the newest first) that Claude put back in its input line, when the line shows
+    only some rows of it (`part`) or a "[Pasted text #1 +120 lines]" in its place; None if none fits."""
+    flat = lambda t: re.sub(r"\s+", "", t)
+    if "[Image #" in held:
+        return None
+    pieces = [flat(x) for x in INPUT_LABEL_RE.split(held)]
+    lines = [int(n or 0) for n in re.findall(r"\[Pasted text #\d+(?: \+(\d+) lines)?\]", held)]
+    for m in messages:
+        f = flat(m)
+        if part and len(pieces) == 1 and len(pieces[0]) >= 20 and pieces[0] in f:
+            return m
+        if not part and len(pieces) == 2 and lines and f.startswith(pieces[0]) and f.endswith(pieces[1]) and \
+                m.strip().count("\n") - held.strip().count("\n") == lines[0]:
+            return m
+    return None
 
 
 def _menu_replaced(lines, start, end, harness="claude"):
@@ -2920,7 +2955,7 @@ def snapshot_pane(pane_id, scrollback=0, history=0):
         "height": h,
         "cursor": {"x": cx, "y": cy},
         "prompt": parse_prompt(ANSI_RE.sub("", text)),
-        "status": parse_status(ANSI_RE.sub("", text)),
+        "status": parse_status(ANSI_RE.sub("", text), "claude"),
         "alt": alt,
         "mouse": mouse,
         "historySize": hist,
@@ -3294,6 +3329,10 @@ def _prompt_text(prompt):
     return "\n\n".join(parts)
 
 
+# "Set model to `Opus 5.6` and saved as your default …", "… for this session only with `xhigh` effort"
+SET_MODEL_RE = re.compile(r"Set model to `?(.+?)(?: \(default\))?`?(?= and saved| for this session|</|$)")
+
+
 class TranscriptNormalizer:
     """Reads a Claude transcript .jsonl file and produces normalized messages."""
 
@@ -3459,6 +3498,19 @@ class TranscriptNormalizer:
         if isinstance(effort, str) and effort:
             self.effort = effort
 
+    def _note_set_model(self, obj):
+        """Claude's /model and /effort count at once, not from the next reply: what they print is in the file."""
+        text = obj.get("content") or (obj.get("message") if isinstance(obj.get("message"), dict) else {}).get("content")
+        if not isinstance(text, str) or not text.startswith("<local-command-stdout>Set "):
+            return
+        text = ANSI_RE.sub("", text[len("<local-command-stdout>"):])
+        m = SET_MODEL_RE.match(text)
+        if m:  # an effort it doesn't name can differ from the last model's: none is shown until the next reply
+            effort = re.search(r"`?(\w+)`? effort\b", text)
+            self.model, self.effort = m[1], effort[1] if effort else None
+        elif m := re.match(r"Set effort level to `?(\w+)", text):
+            self.effort = m[1]
+
     def normalize_obj(self, obj):
         """normalize_line() for an already parsed Claude transcript record."""
         line_type = obj.get("type")
@@ -3469,6 +3521,8 @@ class TranscriptNormalizer:
                 # Model and effort describe the same (newest) record: a newer record without an effort
                 # key must not pair its model with an older record's effort.
                 self.effort = None
+        elif line_type in ("user", "system"):
+            self._note_set_model(obj)
         if obj.get("uuid") and "parentUuid" in obj:  # raw Claude lines; translated pi/Codex records have none
             content = (obj.get("message") or {}).get("content") if isinstance(obj.get("message"), dict) else None
             prompt = line_type == "user" and not obj.get("isMeta") and (
@@ -4591,7 +4645,7 @@ def agy_image(path, image_id):
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("image not found")
-        if st.st_size > UPLOAD_MAX:
+        if st.st_size > IMAGE_MAX:
             raise ValueError("image too large")
         return base64.b64encode(f.read()).decode(), item["mime_type"]
 
@@ -5606,7 +5660,13 @@ class Server:
             first, last = _composer(lines, harness)
             y = snap["cursor"]["y"]
             down = last - y if first <= y <= last else 0
-            tmux_run("send-keys", "-t", pane_id, "--", *(["Down"] * down + ["C-e"] + ["C-u"] * (2 * (last - first) + 3)))
+            keys = ["Down"] * down + ["C-e"] + ["C-u"] * (2 * (last - first) + 3)
+            if harness == "claude" and any(input_hidden(snap["text"])):
+                # Hundreds of Ctrl+U didn't empty a scrolled box (2.1.354); one Ctrl+C does, in an idle Claude
+                if classify_screen_state(ANSI_RE.sub("", snap["text"])) != "idle":
+                    return "Claude's input line holds a long text and Claude is working, so nothing was sent"
+                keys = ["C-c"]
+            tmux_run("send-keys", "-t", pane_id, "--", *keys)
             for _ in range(10):
                 time.sleep(0.1)
                 if parse_input(snapshot_pane(pane_id)["text"], harness) == "":
@@ -6287,15 +6347,20 @@ class Server:
         if harness != "claude":  # snapshot_pane reads the screen as Claude's
             plain_text = ANSI_RE.sub("", snap["text"])
             prompt = parse_prompt(plain_text, harness)
-            if harness == "agy":
-                status = parse_status(plain_text, "agy")
+            status = parse_status(plain_text, harness) if harness else None
         if prompt and type(self._transcript_norm) is TranscriptNormalizer and self._transcript_path:
             try:
                 prompt = enrich_prompt(prompt, self._ask_input(self._transcript_path))
             except Exception as e:  # enrichment is a nicety: never let it stop screen events
                 self._poll_error("enrich_prompt", e)
         inp = parse_input(snap["text"], harness) if not prompt else None
-        rewound = None
+        rewound = inp_part = None
+        if inp and harness == "claude":
+            hidden = any(input_hidden(snap["text"]))
+            if hidden or INPUT_LABEL_RE.search(inp):  # not the text itself: taking it to edit would lose the rest
+                texts = getattr(self._transcript_norm, "_user_texts", {})
+                whole = whole_input(inp, hidden, reversed(list(texts.values())))
+                inp, inp_part = whole, None if whole else inp
         if type(self._transcript_norm) is TranscriptNormalizer:
             # Claude's rewind writes nothing: its dialog ("Rewind") closes on the input box holding the
             # message rewound to ("Restore conversation", "Summarize from here"). Cut the chat there.
@@ -6324,7 +6389,7 @@ class Server:
             pick = codex_backtrack_pick(snap["text"])  # it's in reverse video
             prompt = {**prompt, "detail": (f"Highlighted: {pick}\n" if pick else "") + prompt["detail"]}
         fields = dict(text=snap["text"], width=snap["width"], height=snap["height"], cursor=snap["cursor"],
-                      intro=intro, prompt=prompt, status=status, input=inp, alt=snap["alt"], mouse=snap["mouse"])
+                      intro=intro, prompt=prompt, status=status, input=inp, inputPart=inp_part, alt=snap["alt"], mouse=snap["mouse"])
         screen_harness = {PiNormalizer: "pi", CodexNormalizer: "codex", AgyNormalizer: "agy"}.get(type(self._transcript_norm))
         screen_queue = screen_harness is not None
         if screen_queue:
